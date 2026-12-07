@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { createUnsubscribeToken } from "../lib/unsubscribe.js";
-import { activate, anonymous, as, callApi, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
+import { activate, addAuthor, anonymous, as, callApi, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
 import { runWithRequest } from "./stubs/next-headers.mjs";
 import { flushAfter } from "./stubs/next-server.mjs";
 import { published } from "./stubs/qstash.mjs";
@@ -23,10 +23,12 @@ async function createNewsletter(user, slug) {
 		archiveEnabled: "on",
 		welcomeEnabled: "on",
 		welcomeSubject: "Welcome",
-		welcomeMarkdown: "Thanks for joining.",
+		welcomeContent: "Thanks for joining.",
 	};
 	const url = await as(user, () => catchRedirect(m.newsletters.saveNewsletter(null, form(fields))));
-	return url.split("/").at(-1);
+	const newsletterId = url.split("/").at(-1);
+	await addAuthor(user, newsletterId);
+	return newsletterId;
 }
 
 async function customer(email) {
@@ -249,19 +251,21 @@ describe("adding a deleted contact again", () => {
 });
 
 describe("limits", () => {
-	test("a blocked account can't delete contacts, from the dashboard or the API", async () => {
+	test("a blocked account can still delete contacts, from the dashboard or the API", async () => {
 		const user = await customer("delete-blocked@example.com");
-		await importRows(user, [{ email: "reader@example.org", status: "active" }]);
+		await importRows(user, [
+			{ email: "reader@example.org", status: "active" },
+			{ email: "other@example.org", status: "active" },
+		]);
 		const reader = await findContact(user, "reader@example.org");
+		const other = await findContact(user, "other@example.org");
 		await m.blocks.blockAccount(user.accountId, { reason: "Review" });
 
-		assert.deepEqual(await as(user, () => m.contacts.deleteContact(String(reader._id))), {
-			error: "This account is blocked: Review. Chat with us to unblock it.",
-			code: "account_blocked",
-		});
-		const viaApi = await api(user, "DELETE", `/contacts/${reader._id}`);
-		assert.deepEqual([viaApi.status, viaApi.body.error.code], [403, "account_blocked"]);
-		assert.ok(await findContact(user, "reader@example.org"));
+		assert.deepEqual(await as(user, () => m.contacts.deleteContact(String(reader._id))), { ok: true });
+		assert.equal(await findContact(user, "reader@example.org"), null);
+		const viaApi = await api(user, "DELETE", `/contacts/${other._id}`);
+		assert.deepEqual([viaApi.status, viaApi.body], [200, { id: String(other._id), deleted: true }]);
+		assert.equal(await findContact(user, "other@example.org"), null);
 	});
 
 	test("each key deletes 120 contacts an hour and its account as many across its keys; deleting by hand isn't counted", async () => {

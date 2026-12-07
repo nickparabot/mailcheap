@@ -61,13 +61,21 @@ describe("/welcome", () => {
 		const user = await signIn("new@example.com");
 		assert.equal(await m.onboarding.needsOnboarding(await loadAccount(user)), true);
 
-		const answers = { name: "Field notes", description: "One idea a week.", fromName: "Jane", listSize: "growth", listSource: "Substack" };
+		const answers = {
+			name: "Field notes",
+			description: "One idea a week.",
+			website: "http://www.field-notes.example/about",
+			fromName: "Jane",
+			listSize: "growth",
+			listSource: "Substack",
+		};
 		assert.equal(await welcome(user, answers), "/");
 		const newsletter = await m.Newsletter.findOne({ accountId: user.accountId }).lean();
 		assert.deepEqual(
 			[newsletter.name, newsletter.slug, newsletter.description, newsletter.fromName, newsletter.fromEmail],
 			["Field notes", "field-notes", "One idea a week.", "Jane", "hello@field-notes.mailcheapmail.com"]
 		);
+		assert.deepEqual(newsletter.socialLinks, ["https://www.field-notes.example/about"], "its website is its first link, on https");
 		assert.deepEqual(getCleanupSettings(newsletter), { enabled: true, issues: 6, days: 180 }, "list cleanup starts on");
 		const account = await loadAccount(user);
 		assert.deepEqual([account.onboarding.listSize, account.onboarding.listSource], ["growth", "Substack"]);
@@ -89,18 +97,36 @@ describe("/welcome", () => {
 		assert.equal(m.onboarding.getRecommendedPlanId({ onboarding: { listSize: "more" } }), "max");
 	});
 
+	test("a name with an insult isn't taken, and one whose slug would pass for a brand gets a plain slug", async () => {
+		const troll = await signIn("onboarding-insult@example.com");
+		assert.deepEqual(await as(troll, () => m.welcome.completeOnboarding(null, form({ name: "Mocha govno" }))), {
+			error: "This name isn't available, pick another one",
+		});
+		assert.equal(await m.Newsletter.countDocuments({ accountId: troll.accountId }), 0);
+
+		const user = await signIn("onboarding-brand@example.com");
+		assert.equal(await welcome(user, { name: "PayPal Security" }), "/");
+		assert.match((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).slug, /^newsletter(-\d+)?$/);
+	});
+
 	test("a name is needed, and answers that aren't choices aren't kept", async () => {
 		const user = await signIn("blank@example.com");
 		assert.deepEqual(await as(user, () => m.welcome.completeOnboarding(null, form({ name: "  " }))), { error: "Name your newsletter" });
-		assert.equal(await welcome(user, { name: "Notes", listSize: "huge", listSource: "Myspace" }), "/");
+		assert.equal(await welcome(user, { name: "Notes", listSize: "huge", listSource: "Myspace", website: "not a site" }), "/");
 		assert.equal((await loadAccount(user)).onboarding.listSize, undefined);
+		assert.deepEqual((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).socialLinks, [], "a website that isn't one holds nothing up");
+
+		const typo = await signIn("typo@example.com");
+		assert.equal(await welcome(typo, { name: "Typo notes", website: "jane@field-notes.example" }), "/");
+		assert.deepEqual((await m.Newsletter.findOne({ accountId: typo.accountId }).lean()).socialLinks, [], "an email address isn't a website");
 	});
 
 	test("the list sizes are steps of one issue a week, each suggesting the plan it names", () => {
 		const suggest = (listSize) => m.onboarding.getRecommendedPlanId({ onboarding: { listSize } });
 		// About 4.33 emails per subscriber a month: 15,000 subscribers take 64,950 of Growth's 75,000, 45,000 take 194,850 of
 		// Pro's 200,000 and 100,000 take 433,000 of Scale's 500,000. Starter's 20,000 hold about 4,600, and Under 5,000 stays
-		// on it: most new lists are far smaller. Max's 2,000,000 hold about 460,000.
+		// on it: most new lists are far smaller. Max's 2,000,000 hold about 460,000, so Over 100,000 starts on it and not on
+		// Ultra, the largest plan.
 		assert.deepEqual(
 			m.onboarding.LIST_SIZES.map(({ id, label }) => [label, suggest(id)]),
 			[
@@ -115,7 +141,12 @@ describe("/welcome", () => {
 	});
 
 	test("while Max isn't on sale, Over 100,000 suggests the largest plan that is", () => {
-		const onSale = m.plans.PLANS.filter(({ id }) => id !== "max");
+		const suggestOver = (offSale) =>
+			m.onboarding.getRecommendedPlanId({ onboarding: { listSize: "more" } }, m.plans.PLANS.filter(({ id }) => !offSale.includes(id)));
+		assert.equal(suggestOver(["ultra"]), "max", "Ultra's prices not in yet");
+		assert.equal(suggestOver(["max"]), "ultra");
+		assert.equal(suggestOver(["max", "ultra"]), "scale");
+		const onSale = m.plans.PLANS.filter(({ id }) => !["max", "ultra"].includes(id));
 		const suggest = (listSize) => m.onboarding.getRecommendedPlanId({ onboarding: { listSize } }, onSale);
 		assert.deepEqual(["none", "starter", "growth", "pro", "scale", "more"].map(suggest), ["starter", "starter", "growth", "pro", "scale", "scale"]);
 	});
@@ -232,7 +263,7 @@ describe("without a plan", () => {
 		await welcome(user, { name: "Welcome trial" });
 		const { _id, name, slug } = await m.Newsletter.findOne({ accountId: user.accountId }).lean();
 		const newsletterId = String(_id);
-		const settings = { id: newsletterId, name, slug, postalAddress: "1 Main St, Paris", welcomeEnabled: "on", welcomeSubject: "Welcome", welcomeMarkdown: "Thanks." };
+		const settings = { id: newsletterId, name, slug, postalAddress: "1 Main St, Paris", welcomeEnabled: "on", welcomeSubject: "Welcome", welcomeContent: "Thanks." };
 		assert.equal((await as(user, () => m.newsletters.saveNewsletter(null, form(settings)))).ok, true, "signups don't confirm, so the welcome email is on");
 		const add = (email) => as(user, () => m.contacts.addContact(null, form({ newsletterId, email, consent: "on" })));
 

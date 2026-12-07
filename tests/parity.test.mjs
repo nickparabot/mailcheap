@@ -3,6 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { MAX_TAG_LENGTH } from "../lib/contact-fields.js";
 import { activate, anonymous, as, form, signIn, startTestApp } from "./helpers/app.mjs";
 
 // Every action of the registry has to reach every surface: a REST route, an MCP tool, the docs. And the
@@ -47,6 +48,24 @@ function readExportedFunctions(source) {
 		isAsync: Boolean(match[1]),
 		body: source.slice(match.index, starts[index + 1]?.index ?? source.length),
 	}));
+}
+
+// Every field named tag or tags in a JSON schema, at any depth, with the string schemas it takes: [path, schema].
+function findTagInputs(schema, path = "") {
+	if (!schema || typeof schema !== "object") return [];
+	const found = [];
+	for (const [name, field] of Object.entries(schema.properties ?? {})) {
+		if (name === "tag" || name === "tags") found.push(...findStrings(field).map((string) => [`${path}${name}`, string]));
+		found.push(...findTagInputs(field, `${path}${name}.`));
+	}
+	for (const nested of [schema.items, ...(schema.anyOf ?? []), ...Object.values(schema.$defs ?? {})]) found.push(...findTagInputs(nested, path));
+	return found;
+}
+
+function findStrings(schema) {
+	if (!schema) return [];
+	if (schema.type === "string") return [schema];
+	return [schema.items, ...(schema.anyOf ?? [])].flatMap(findStrings);
 }
 
 async function listTools(key) {
@@ -107,7 +126,7 @@ describe("every action", () => {
 				{
 					title: action.title,
 					readOnlyHint: action.readOnly,
-					destructiveHint: action.destructive,
+					destructiveHint: action.destructive || (!action.readOnly && !action.additive),
 					idempotentHint: action.idempotent,
 					openWorldHint: action.openWorld,
 				},
@@ -151,6 +170,19 @@ describe("every action", () => {
 		}
 	});
 
+	test("takes tags as long as a contact's tags can be, as the docs and OpenAPI say", () => {
+		const found = new Set();
+		for (const action of m.registry.ACTIONS) {
+			for (const [path, schema] of findTagInputs(m.reference.toJsonSchema(action.input, "input"))) {
+				assert.equal(schema.maxLength, MAX_TAG_LENGTH, `${action.name} ${path}`);
+				found.add(`${action.name} ${path}`);
+			}
+		}
+		for (const input of ["add_contact tags", "update_contact tags", "tag_contacts tags", "import_contacts contacts.tags", "list_contacts tag", "create_automation trigger.tag", "create_signup_form tag"]) {
+			assert.ok(found.has(input), input);
+		}
+	});
+
 	test("that sends is marked destructive and says sending can't be undone", () => {
 		const sends = m.registry.ACTIONS.filter((action) => action.destructive && action.openWorld && action.group === "Campaigns");
 		assert.deepEqual(sends.map(({ name }) => name).sort(), [...SEND_TOOLS].sort());
@@ -169,7 +201,7 @@ describe("dashboard server actions", () => {
 			const source = await readFile(join(ROOT, file), "utf8");
 			assert.match(source, /^"use server";/, `${file} is a server action file`);
 			for (const [, specifier] of source.matchAll(/^import [^;]+ from "([^"]+)";$/gm)) {
-				assert.ok(ALLOWED_IMPORTS.has(specifier), `${file} imports ${specifier}: server actions go through runDashboardAction`);
+				assert.ok(ALLOWED_IMPORTS.has(specifier), `${file} imports ${specifier}: server actions go through runDashboardAction or runAccountAction`);
 			}
 		}
 	});
@@ -184,7 +216,7 @@ describe("dashboard server actions", () => {
 			for (const { name, isAsync, body } of functions) {
 				assert.ok(isAsync, `${file} ${name} is async`);
 				if (VIEW_ACTIONS.has(name)) continue;
-				const names = [...body.matchAll(/runDashboardAction\(\s*"([a-z_]+)"/g)].map(([, action]) => action);
+				const names = [...body.matchAll(/run(?:Dashboard|Account)Action\(\s*"([a-z_]+)"/g)].map(([, action]) => action);
 				assert.ok(names.length > 0, `${file} ${name} doesn't run a registered action`);
 				for (const action of names) {
 					assert.ok(m.registry.getAction(action), `${file} ${name} runs ${action}, which isn't registered`);
@@ -195,10 +227,13 @@ describe("dashboard server actions", () => {
 		assert.ok(used.size >= 25, `the dashboard uses ${used.size} actions`);
 	});
 
-	test("the image picker's route runs the upload and list actions too", async () => {
+	test("the image picker's route runs the upload and list actions too, and the editor's videos create_video_block", async () => {
 		const source = await readFile(join(ROOT, "app/api/uploads/route.js"), "utf8");
 		assert.match(source, /runAction\("upload_image"/);
 		assert.match(source, /runAction\("list_images"/);
 		assert.doesNotMatch(source, /from "@\/models\//);
+		const videos = await readFile(join(ROOT, "app/api/videos/route.js"), "utf8");
+		assert.match(videos, /runAction\("create_video_block"/);
+		assert.doesNotMatch(videos, /from "@\/models\//);
 	});
 });

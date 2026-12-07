@@ -33,6 +33,7 @@ before(async () => {
 		JobLane: (await import("../models/JobLane.js")).default,
 		Alert: (await import("../models/Alert.js")).default,
 		Campaign: (await import("../models/Campaign.js")).default,
+		Author: (await import("../models/Author.js")).default,
 		Message: (await import("../models/Message.js")).default,
 	};
 });
@@ -105,6 +106,9 @@ test("a campaign goes out through the local queue: its batches are jobs, run in 
 	await as(user, () => m.contacts.importContacts({ newsletterId, consent: true, rows }));
 	const id = (await as(user, () => catchRedirect(m.campaigns.createCampaign(newsletterId)))).split("/").at(-1);
 	await as(user, () => m.campaigns.saveCampaign(id, { subject: "Issue", previewText: "This week", body: "<p>Hello</p>" }));
+	// An issue needs an author before it goes out (lib/author-rules.js).
+	const author = await m.Author.create({ accountId: user.accountId, newsletterId, name: "Jo", email: "jo@jobs-sender.dev" });
+	await m.Campaign.updateOne({ accountId: user.accountId, _id: id }, { $set: { authorId: author._id } });
 
 	assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
 	const batches = await m.Job.find({ kind: "send-batch" }).lean();

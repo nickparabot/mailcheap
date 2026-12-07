@@ -15,6 +15,7 @@ before(async () => {
 	m = {
 		page: (await import("../app/admin/newsletters/[id]/page.js")).default,
 		review: await import("../lib/content-review.js"),
+		alerts: await import("../lib/alerts.js"),
 	};
 	admin = await signIn("ops@example.com");
 	customer = await signIn("customer@example.com");
@@ -75,5 +76,76 @@ test("the admin sees the held confirmation email, what the check found and the d
 	assert.match(markup, /<iframe[^>]*sandbox=""/i);
 	assert.ok(markup.includes("Log in to your bank first"), "the email as its owner wrote it");
 	assert.ok(markup.includes(`/admin?account=${customer.accountId}`), "the account links to its row");
+	assert.ok(!markup.includes("reader-one@example.org"));
+});
+
+test("its alerts include the ones only for the admin page, which are never emailed", async () => {
+	await m.alerts.sendAlert({
+		accountId: null,
+		key: `gmail-backoff:${newsletterId}`,
+		title: "Gmail is rate limiting a newsletter",
+		detail: `Field notes (field-notes.example.com), account ${customer.accountId}. Gmail answered: 4.7.28 Reputation.`,
+		path: `/admin/newsletters/${newsletterId}`,
+	});
+	const markup = renderToStaticMarkup(await as(admin, () => open(newsletterId)));
+	assert.ok(markup.includes("Gmail is rate limiting a newsletter"));
+});
+
+test("its website opens in a new tab with its favicon once it's live, and says why there's none to open until then", async () => {
+	const db = mongoose.connection.db;
+	const website = async () => renderToStaticMarkup(await as(admin, () => open(newsletterId))).match(/<dt[^>]*>Website<\/dt><dd[^>]*>(.*?)<\/dd>/)?.[1];
+	assert.match(await website(), />Off</);
+	await db.collection("newsletters").updateOne({ _id: newsletterId }, { $set: { archiveEnabled: true } });
+	assert.match(await website(), />Not live yet: no issue on it</, "on, but its website only answers once an issue is on it");
+
+	await db.collection("campaigns").insertOne({
+		accountId: customer.accountId,
+		newsletterId,
+		subject: "First notes",
+		format: "markdown",
+		markdown: "Hello.",
+		status: "sent",
+		source: "dashboard",
+		sentAt: new Date(),
+	});
+	const link = await website();
+	assert.match(link, /^<a href="https:\/\/field-notes-signups\.mailcheapmail\.com\/" target="_blank" rel="noopener noreferrer"/);
+	assert.ok(link.includes("favicons?domain=field-notes-signups.mailcheapmail.com"), "with its favicon");
+	assert.ok(link.includes(">field-notes-signups.mailcheapmail.com</span>"));
+
+	await db.collection("accounts").updateOne({ _id: customer.accountId }, { $set: { subscriptionStatus: "canceled" } });
+	assert.match(await website(), />Offline: no active plan</);
+	await activate(customer, { plan: "growth" });
+});
+
+test("the admin sees an issue of the newsletter, the words it would send, and nothing of another account", async () => {
+	const db = mongoose.connection.db;
+	const { insertedId } = await db.collection("campaigns").insertOne({
+		accountId: customer.accountId,
+		newsletterId,
+		subject: "Field report",
+		previewText: "From the road",
+		format: "markdown",
+		markdown: "The river was high.",
+		status: "sent",
+		source: "dashboard",
+		sentAt: new Date(),
+		createdAt: new Date(),
+	});
+	await db.collection("campaigns").insertOne({
+		accountId: new mongoose.Types.ObjectId(),
+		newsletterId,
+		subject: "Someone else",
+		format: "markdown",
+		markdown: "Not this account's words.",
+		status: "sent",
+		createdAt: new Date(),
+	});
+	const markup = renderToStaticMarkup(await as(admin, () => open(newsletterId)));
+	assert.match(markup, /Field report<\/a>\s*<span[^>]*> · Sent<\/span>/);
+	assert.ok(markup.includes("From the road"));
+	assert.ok(markup.includes("The river was high."));
+	assert.ok(markup.includes(`/admin/campaigns/${insertedId}`));
+	assert.ok(!markup.includes("Not this account's words."));
 	assert.ok(!markup.includes("reader-one@example.org"));
 });

@@ -1,7 +1,8 @@
 import { Suspense } from "react";
 import Form from "next/form";
 import Link from "next/link";
-import { Search, Users } from "lucide-react";
+import { Users } from "lucide-react";
+import CardAdminTask from "@/components/CardAdminTask";
 import CardPostmaster from "@/components/CardPostmaster";
 import CardSendingCapacity from "@/components/CardSendingCapacity";
 import CardSettings from "@/components/CardSettings";
@@ -9,13 +10,13 @@ import CardStat from "@/components/CardStat";
 import CardUndeliverable from "@/components/CardUndeliverable";
 import ChartSendsDaily from "@/components/ChartSendsDaily";
 import HeaderPage from "@/components/HeaderPage";
+import InputSearch from "@/components/InputSearch";
 import ListAttention from "@/components/ListAttention";
 import { SkeletonSendingCapacity, SkeletonSesAccount } from "@/components/SkeletonOverview";
 import StateEmpty from "@/components/StateEmpty";
 import TableAccounts from "@/components/TableAccounts";
 import TableRecentCampaigns from "@/components/TableRecentCampaigns";
 import TextEmpty from "@/components/TextEmpty";
-import { Input } from "@/components/ui/input";
 import { listAccountsForAdmin } from "@/lib/accounts";
 import { getAccountTotals, getEmailStats, listAttention, listRecentCampaigns } from "@/lib/admin-stats";
 import { requireAdmin } from "@/lib/auth";
@@ -24,6 +25,7 @@ import { formatNumber, formatPercent } from "@/lib/format";
 import { countGlobalSuppressions } from "@/lib/global-suppressions";
 import { getSendingCapacity } from "@/lib/sending-capacity";
 import { serialize } from "@/lib/serialize";
+import { siteExtensions } from "@/lib/site-extensions";
 import { cn } from "@/lib/utils";
 import { isObjectIdString } from "@/lib/validation";
 
@@ -51,6 +53,7 @@ export default async function AdminPage({ searchParams }) {
 		countGlobalSuppressions(),
 	]);
 	const hasPlans = isCloud();
+	const tasks = isCloud() ? siteExtensions.adminTasks : [];
 	const listed = [...pinned, ...accounts.filter(({ _id }) => String(_id) !== pinnedId)];
 
 	return (
@@ -114,16 +117,13 @@ export default async function AdminPage({ searchParams }) {
 								</Link>
 							)}
 						</h2>
-						<Form action="/admin" className="relative w-full sm:w-72">
-							<Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-							<Input
-								type="search"
+						<Form action="/admin" className="w-full sm:w-72">
+							<InputSearch
 								name="q"
 								defaultValue={search}
 								maxLength={MAX_SEARCH_LENGTH}
 								placeholder="Email, newsletter or account ID"
 								aria-label="Search accounts"
-								className="pl-9"
 							/>
 						</Form>
 					</div>
@@ -147,6 +147,15 @@ export default async function AdminPage({ searchParams }) {
 						<CardPostmaster notice={typeof postmaster === "string" ? postmaster : undefined} />
 					</Suspense>
 				</section>
+
+				{tasks.length > 0 && (
+					<section style={{ "--stagger": 6 }} className="flex flex-col gap-3 animate-enter">
+						<h2 className="text-sm font-medium text-muted-foreground">One-off jobs</h2>
+						{tasks.map(({ id, title, description }) => (
+							<CardAdminTask key={id} id={id} title={title} description={description} />
+						))}
+					</section>
+				)}
 			</div>
 		</>
 	);
@@ -165,7 +174,11 @@ function Metric({ label, value, limit }) {
 }
 
 // "2 past due · 1 on a free plan", with only what applies.
-function describePaying({ pastDue, onFreePlan }) {
-	const parts = [pastDue > 0 && `${formatNumber(pastDue)} past due`, onFreePlan > 0 && `${formatNumber(onFreePlan)} on a free plan`].filter(Boolean);
+function describePaying({ pastDue, billingPaused, onFreePlan }) {
+	const parts = [
+		pastDue > 0 && `${formatNumber(pastDue)} past due`,
+		billingPaused > 0 && `${formatNumber(billingPaused)} blocked, not billed`,
+		onFreePlan > 0 && `${formatNumber(onFreePlan)} on a free plan`,
+	].filter(Boolean);
 	return parts.length > 0 ? parts.join(" · ") : null;
 }

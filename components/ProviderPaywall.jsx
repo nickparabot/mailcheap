@@ -7,7 +7,8 @@ import { PaywallContext } from "@/lib/use-paywall";
 
 // The dashboard opens without a plan. What costs something (sending, imports, domains, API keys) opens this
 // instead, with the plans as the pricing page shows them. pricing: lib/pricing.js, on the plan the list fits.
-export default function ProviderPaywall({ hasPlan, pricing, children }) {
+// subscribers: active contacts, for the plan-fit note on the slider. supportChatPath: its Chat with us link.
+export default function ProviderPaywall({ hasPlan, pricing, subscribers = 0, supportChatPath = null, children }) {
 	const [state, setState] = useState({ isOpen: false, reason: "default" });
 	const value = useMemo(() => ({ hasPlan, open: (reason = "default") => setState({ isOpen: true, reason }) }), [hasPlan]);
 
@@ -25,7 +26,7 @@ export default function ProviderPaywall({ hasPlan, pricing, children }) {
 								Every plan has every feature. Your newsletter and drafts are saved.
 							</DialogDescription>
 						</DialogHeader>
-						<SliderPricing {...pricing} />
+						<SliderPricing {...pricing} subscribers={subscribers} supportChatPath={supportChatPath} />
 					</DialogContent>
 				</Dialog>
 			)}
@@ -37,7 +38,9 @@ const TITLES = {
 	default: "Pick a plan to start sending",
 	send: "Pick a plan to send your campaign",
 	schedule: "Pick a plan to schedule your campaign",
+	automation: "Pick a plan to turn on your automation",
 	test: "Pick a plan to send test emails",
+	signupEmails: "Pick a plan to grow your list",
 	import: "Pick a plan to add subscribers",
 	contact: "Pick a plan to add more contacts",
 	domain: "Pick a plan to send from your own domain",
@@ -45,4 +48,5 @@ const TITLES = {
 	upload: "Pick a plan to upload more images",
 	website: "Pick a plan to put your website online",
 	websiteDomain: "Pick a plan to put your website on your own domain",
+	team: "Pick a plan to invite your team",
 };

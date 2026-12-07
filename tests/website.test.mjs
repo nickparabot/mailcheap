@@ -4,9 +4,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createConfirmToken } from "../lib/confirmation.js";
 import { getNewsletterDraft } from "../lib/newsletter-form.js";
+import { READER_TEXT_DEFAULTS, READER_TEXT_LIMITS, fillReaders, getReaderTexts, joinSentences } from "../lib/reader-texts.js";
+import { getSignupForm } from "../lib/signup-form.js";
+import { renderDonePage, renderFormPage } from "../lib/signup-form-page.js";
 import { createUnsubscribeToken } from "../lib/unsubscribe.js";
-import { activate, anonymous, as, callApi, catchNotFound, catchRedirect, form, signIn, startTestApp } from "./helpers/app.mjs";
+import { activate, addAuthor, anonymous, as, callApi, catchNotFound, catchRedirect, confirmFromPage, form, signIn, startTestApp } from "./helpers/app.mjs";
 import { revalidatedPaths } from "./stubs/next-cache.mjs";
+import { runWithRequest } from "./stubs/next-headers.mjs";
 import { flushAfter } from "./stubs/next-server.mjs";
 
 // A newsletter's website, its archive at <slug>.<shared domain>, starts on for new newsletters, however they're created.
@@ -27,8 +31,13 @@ async function customer(email) {
 }
 
 async function createNewsletter(user, body) {
-	const response = await callApi("POST", "/api/v1/newsletters", { key: user.key, body });
+	// Own address in the body: the open-source tree has no server default (MailCheap Cloud's is private).
+	const response = await callApi("POST", "/api/v1/newsletters", {
+		key: user.key,
+		body: { postalAddress: "1 Main St, Paris", ...body },
+	});
 	assert.equal(response.status, 201, JSON.stringify(response.body));
+	await addAuthor(user, response.body.id);
 	return response.body;
 }
 
@@ -69,11 +78,39 @@ async function renderSettings(user, page = m.settingsPage) {
 	return renderToStaticMarkup(createElement(m.TooltipProvider, null, element));
 }
 
+async function renderEditor(user) {
+	return renderSettings(user, m.editorPage);
+}
+
 // The confirm page's link to the website, shown once the reader is in. The page also holds the newsletter's theme.
 async function confirmPageArchiveUrl(token) {
 	const page = await anonymous(() => m.confirmPage({ searchParams: Promise.resolve({ token }) }));
 	const form = [page.props.children].flat().find((child) => child?.props && "archiveUrl" in child.props);
 	return form.props.archiveUrl;
+}
+
+async function sendFirstIssue(user, newsletter) {
+	const rows = [{ email: `reader@${newsletter.slug}.example.org`, status: "active" }];
+	await as(user, () => m.contacts.importContacts({ newsletterId: newsletter.id, consent: true, rows }));
+	const id = (await as(user, () => catchRedirect(m.campaigns.createCampaign(newsletter.id)))).split("/").at(-1);
+	await as(user, () => m.campaigns.saveCampaign(id, { subject: "First issue", previewText: "Hello", body: "<p>Hello readers</p>" }));
+	assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
+}
+
+// A component in the layout every page of the website shares, with its props, or null.
+async function findInLayout(slug, type) {
+	const find = (node) => {
+		if (Array.isArray(node)) return node.map(find).find(Boolean) ?? null;
+		if (!node || typeof node !== "object") return null;
+		return node.type === type ? node : find(node.props?.children);
+	};
+	const layout = await anonymous(() => m.archiveLayout({ children: null, params: Promise.resolve({ slug }) }));
+	return find(layout)?.props ?? null;
+}
+
+// What the website's pages load (components/ScriptWebsiteAnalytics.jsx).
+async function websiteAnalytics(slug) {
+	return (await findInLayout(slug, m.ScriptWebsiteAnalytics))?.analytics ?? null;
 }
 
 function unsubscribe({ slug, id }, contact, body) {
@@ -86,17 +123,24 @@ before(async () => {
 	m = {
 		welcome: await import("../app/welcome/actions.js"),
 		newsletters: await import("../app/(app)/newsletters/actions.js"),
+		editorPage: await import("../app/(app)/newsletters/website/editor/page.js"),
 		settingsPage: await import("../app/(app)/newsletters/website/page.js"),
 		settingsOverview: await import("../app/(app)/newsletters/page.js"),
 		campaigns: await import("../app/(app)/campaigns/actions.js"),
 		contacts: await import("../app/(app)/contacts/actions.js"),
 		apiKeys: await import("../app/(app)/api-keys/actions.js"),
 		archive: await import("../app/archive/actions.js"),
+		archiveLayout: (await import("../app/archive/[slug]/layout.js")).default,
+		ScriptWebsiteAnalytics: (await import("../components/ScriptWebsiteAnalytics.jsx")).default,
+		ProviderSubscribe: (await import("../components/ProviderSubscribe.jsx")).default,
+		PitchSubscribe: (await import("../components/PitchSubscribe.jsx")).default,
+		ScriptWebsiteCode: (await import("../components/ScriptWebsiteCode.jsx")).default,
+		websiteCodeRoute: await import("../app/api/website-code/route.js"),
 		archivePage: (await import("../app/archive/[slug]/page.js")).default,
+		archiveData: await import("../lib/archive-data.js"),
 		issuePage: (await import("../app/archive/[slug]/p/[post]/page.js")).default,
 		sitemapRoute: await import("../app/archive/[slug]/sitemap/route.js"),
 		robotsRoute: await import("../app/archive/[slug]/robots/route.js"),
-		confirm: await import("../app/confirm/actions.js"),
 		confirmPage: (await import("../app/confirm/page.js")).default,
 		unsubscribeRoute: await import("../app/api/unsubscribe/route.js"),
 		mcpRoute: await import("../app/mcp/route.js"),
@@ -137,7 +181,7 @@ describe("before the first issue", () => {
 		assert.equal(waiting.archiveEnabled, true);
 		assert.deepEqual(await visitWebsite(waiting.slug, "first-issue"), HIDDEN);
 		assert.deepEqual(await visitWebsite(off.slug, "first-issue"), HIDDEN, "the same as a website that's off");
-		for (const path of ["/unsubscribe?token=token", "/api/unsubscribe?token=token", "/confirm?token=token"]) {
+		for (const path of ["/unsubscribe?token=token", "/api/unsubscribe?token=token", "/confirm?token=token", "/api/confirm"]) {
 			assert.equal((await visitHost(waiting.slug, path)).headers.get("x-middleware-next"), "1", path);
 		}
 
@@ -147,7 +191,7 @@ describe("before the first issue", () => {
 		const reader = await m.Contact.findOne({ accountId: user.accountId, email: "early@example.org" }).lean();
 		const token = createConfirmToken({ contactId: reader._id, newsletterId: waiting.id });
 		assert.equal(await confirmPageArchiveUrl(token), null, "the confirm page doesn't link to a website that isn't up");
-		assert.deepEqual(await anonymous(() => m.confirm.confirmSubscription(token)), { ok: true });
+		assert.deepEqual((await confirmFromPage(token, { host: `${waiting.slug}.${SHARED_DOMAIN}` })).body, { ok: true });
 		await flushAfter();
 
 		const other = await m.Contact.create({ accountId: user.accountId, newsletterId: waiting.id, email: "footer@example.org", status: "active" });
@@ -197,6 +241,28 @@ describe("the first issue", () => {
 	});
 });
 
+describe("the issues on it", () => {
+	test("the newest leads from the moment it starts going out, before its last email has gone", async () => {
+		const user = await customer("website-order@example.com");
+		const created = await createNewsletter(user, { name: "Order notes" });
+		await sendFirstIssue(user, created);
+		const HOUR_MS = 3_600_000;
+		const first = await m.Campaign.findOne({ accountId: user.accountId, newsletterId: created.id }).lean();
+		const startedAt = new Date(Date.now() - 2 * HOUR_MS);
+		await m.Campaign.updateOne({ accountId: user.accountId, _id: first._id }, { $set: { status: "sent", startedAt, sentAt: new Date(Date.now() - HOUR_MS) } });
+
+		const id = (await as(user, () => catchRedirect(m.campaigns.createCampaign(created.id)))).split("/").at(-1);
+		await as(user, () => m.campaigns.saveCampaign(id, { subject: "Second issue", previewText: "Again", body: "<p>Hello again</p>" }));
+		assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
+		await m.Campaign.updateOne({ accountId: user.accountId, _id: id }, { $set: { status: "sending", startedAt: new Date() }, $unset: { sentAt: 1 } });
+
+		const newsletter = await m.Newsletter.findOne({ accountId: user.accountId, _id: created.id }).lean();
+		const subjects = (issues) => issues.map(({ subject }) => subject);
+		assert.deepEqual(subjects(await m.archiveData.listArchiveIssues(newsletter)), ["Second issue", "First issue"], "the website's latest issue");
+		assert.deepEqual(subjects(await m.archiveData.listPublishedIssues(newsletter)), ["Second issue", "First issue"], "the API's");
+	});
+});
+
 describe("newsletters saved before", () => {
 	test("keep their setting: saving them never turns their website on", async () => {
 		const user = await customer("website-saved@example.com");
@@ -214,5 +280,282 @@ describe("newsletters saved before", () => {
 			assert.equal(Boolean(stored.archiveEnabled), isOn);
 			assert.equal(getNewsletterDraft({ newsletter: stored, domains: [], sharedDomain: SHARED_DOMAIN }).isArchiveEnabled, isOn);
 		}
+	});
+});
+
+// Google Analytics, Tag Manager and the Meta pixel on the website (lib/website-analytics.js), each saved as its ID.
+describe("analytics", () => {
+	const IDS = { googleAnalytics: "G-PSW1MY7HB4", googleTagManager: "GTM-ABCDEFGH", metaPixel: "123456789012345" };
+	const GOOGLE_ANALYTICS_CODE =
+		'<script async src="https://www.googletagmanager.com/gtag/js?id=G-PSW1MY7HB4"></script>\n<script>gtag("config", "G-PSW1MY7HB4");</script>';
+
+	test("the Website page, the REST API and MCP take each tool's ID or its code, and keep the ID", async () => {
+		const user = await customer("website-analytics@example.com");
+		const created = await createNewsletter(user, { name: "Counted notes", analytics: { googleAnalytics: GOOGLE_ANALYTICS_CODE } });
+		assert.deepEqual(created.analytics, { googleAnalytics: "G-PSW1MY7HB4", googleTagManager: "", metaPixel: "" });
+
+		const patch = (analytics) => callApi("PATCH", `/api/v1/newsletters/${created.id}`, { key: user.key, body: { analytics } });
+		const patched = await patch({ metaPixel: "<script>fbq('init', '123456789012345');</script>" });
+		assert.equal(patched.status, 200, JSON.stringify(patched.body));
+		assert.deepEqual(patched.body.analytics, { ...IDS, googleTagManager: "" }, "the tools a change leaves out stay");
+		const refused = await patch({ googleTagManager: "G-PSW1MY7HB4" });
+		assert.deepEqual(
+			[refused.status, refused.body.error],
+			[
+				400,
+				{
+					code: "validation_failed",
+					message: "That's a Google Analytics measurement ID: paste it under Google Analytics",
+					reason: "invalid_request",
+				},
+			]
+		);
+		const viaMcp = await callTool(user.key, "update_newsletter", { id: created.id, analytics: { googleTagManager: "gtm-abcdefgh" } });
+		assert.deepEqual(viaMcp.structuredContent.analytics, IDS);
+
+		const revalidatedBefore = revalidatedPaths.length;
+		const fields = { id: created.id, section: "website-settings", archiveEnabled: "on", ...IDS, googleAnalytics: "" };
+		assert.equal((await as(user, () => m.newsletters.saveNewsletter(null, form(fields)))).ok, true);
+		const stored = await m.Newsletter.findOne({ accountId: user.accountId, _id: created.id }).lean();
+		assert.deepEqual(stored.analytics, { googleTagManager: "GTM-ABCDEFGH", metaPixel: "123456789012345" }, "a field cleared there removes its tool");
+		assert.ok(
+			revalidatedPaths.slice(revalidatedBefore).some(([path, type]) => path === "/archive/[slug]" && type === "layout"),
+			"the website's cached pages load the change on their next visit"
+		);
+
+		const settings = await renderSettings(user);
+		assert.match(settings, /value="GTM-ABCDEFGH"/);
+		assert.match(settings, /value="123456789012345"/);
+		assert.match(settings, /On counted-notes\.mailcheapmail\.com, it runs Google&#x27;s own tags; on your own domain, all of them\./);
+		for (const color of ["#f9ab00", "#246fdb", "#0082fb"]) assert.match(settings, new RegExp(`fill="${color}"`), `each tool has its logo: ${color}`);
+		assert.doesNotMatch(settings, /s2\/favicons\?domain=(analytics|tagmanager)\.google\.com/, "not Google's G for both");
+		assert.match(settings, /href="\/help\/website-analytics"/);
+		assert.match(settings, /Runs once your website is on your own domain, never on counted-notes\.mailcheapmail\.com, which other newsletters share\./);
+		assert.match(settings, /name="customCode"/);
+		assert.match(settings, /href="\/help\/website-analytics#custom-code"/);
+	});
+
+	test("every page of the website loads them: Tag Manager limited to Google's tags on the shared domain, all of them on the newsletter's own", async () => {
+		const user = await customer("website-analytics-live@example.com");
+		const newsletter = await createNewsletter(user, { name: "Tracked notes", postalAddress: "1 Main St, Paris", analytics: IDS });
+		await sendFirstIssue(user, newsletter);
+		assert.deepEqual(await websiteAnalytics(newsletter.slug), { ...IDS, ownDomain: null }, "its pages limit them wherever they're served");
+
+		const scope = { accountId: user.accountId, _id: newsletter.id };
+		await m.Newsletter.updateOne(scope, { $set: { archiveHost: "news.tracked.example.com" } });
+		assert.deepEqual(await websiteAnalytics(newsletter.slug), { ...IDS, ownDomain: "news.tracked.example.com" }, "and run them as they come there");
+		await m.Newsletter.updateOne(scope, { $unset: { analytics: 1 } });
+		assert.equal(await websiteAnalytics(newsletter.slug), null, "nothing loads without a tool");
+	});
+});
+
+// The newsletter's own code for its website (lib/website-code.js): any HTML, run on its own domain only.
+describe("custom code", () => {
+	const CODE = '<script async src="https://static.getclicky.com/101234567.js"></script>';
+
+	// What app/api/website-code answers to a page on host: the code, or the status without it.
+	async function websiteCode(host) {
+		const response = await m.websiteCodeRoute.GET(new Request(`https://${host}/api/website-code`, { headers: { host } }));
+		if (response.status !== 200) return response.status;
+		assert.equal(response.headers.get("cache-control"), "private, max-age=60", "no shared cache hands it to another host");
+		return (await response.json()).code;
+	}
+
+	test("is saved from the Website page and the API, and only ever reaches the newsletter's own domain", async () => {
+		const user = await customer("website-code@example.com");
+		const newsletter = await createNewsletter(user, { name: "Coded notes", postalAddress: "1 Main St, Paris", customCode: CODE });
+		assert.equal(newsletter.customCode, CODE);
+		await sendFirstIssue(user, newsletter);
+		const shared = `coded-notes.${SHARED_DOMAIN}`;
+		const own = "news.coded.example.com";
+		assert.equal(await websiteCode(shared), 204, "never on the shared domain");
+		assert.equal(await findInLayout(newsletter.slug, m.ScriptWebsiteCode), null, "its pages don't ask for it without an own domain");
+
+		const scope = { accountId: user.accountId, _id: newsletter.id };
+		await m.Newsletter.updateOne(scope, { $set: { archiveHost: own } });
+		assert.equal(await websiteCode(own), CODE, "on its own domain");
+		assert.deepEqual(await findInLayout(newsletter.slug, m.ScriptWebsiteCode), { ownDomain: own }, "where its pages ask for it");
+		assert.equal(await websiteCode(shared), 204, "its address on the shared domain still never gets it");
+		assert.equal(await websiteCode("localhost:3000"), 204, "nor the app");
+
+		await m.Newsletter.updateOne(scope, { $set: { archiveEnabled: false } });
+		assert.equal(await websiteCode(own), 204, "nor a website that's off");
+		await m.Newsletter.updateOne(scope, { $set: { archiveEnabled: true } });
+
+		const fields = { id: newsletter.id, section: "website-settings", archiveEnabled: "on", googleAnalytics: "", googleTagManager: "", metaPixel: "", customCode: "" };
+		assert.equal((await as(user, () => m.newsletters.saveNewsletter(null, form(fields)))).ok, true);
+		assert.equal(await websiteCode(own), 204, "cleared on the Website page, it's gone");
+		assert.equal(await findInLayout(newsletter.slug, m.ScriptWebsiteCode), null);
+		const settings = await renderSettings(user);
+		assert.match(settings, /Goes in the head of every page of your website, like the code another tool gives you\./);
+	});
+
+	test("code that wouldn't work is refused with the line to fix, while code saved before the checks holds nothing up", async () => {
+		const user = await customer("website-code-checks@example.com");
+		const newsletter = await createNewsletter(user, { name: "Checked notes", customCode: CODE });
+		const scope = { accountId: user.accountId, _id: newsletter.id };
+		const patch = (body) => callApi("PATCH", `/api/v1/newsletters/${newsletter.id}`, { key: user.key, body });
+
+		const unclosed = await patch({ customCode: `${CODE}\n<script>\nwindow.ready = true;` });
+		assert.deepEqual(
+			[unclosed.status, unclosed.body.error],
+			[
+				400,
+				{
+					code: "validation_failed",
+					message: "Custom code, line 2: the <script> tag isn't closed. Add </script> at its end.",
+					reason: "invalid_request",
+				},
+			]
+		);
+		const broken = await patch({ customCode: "<script>\nstart(;\n</script>" });
+		assert.equal(broken.body.error.message, "Custom code, line 2: this script has a JavaScript error: Unexpected token ';'.");
+		const viaMcp = await callTool(user.key, "update_newsletter", {
+			id: newsletter.id,
+			customCode: '<script async src="https://www.googletagmanager.com/gtag/js?id=G-PSW1MY7HB4"></script>',
+		});
+		assert.equal(viaMcp.isError, true);
+		assert.match(viaMcp.content[0].text, /Custom code, line 1: that's Google Analytics code\. Paste it under Google Analytics instead/);
+		const fields = { id: newsletter.id, section: "website-settings", archiveEnabled: "on", googleAnalytics: "", googleTagManager: "", metaPixel: "" };
+		const save = (customCode) => as(user, () => m.newsletters.saveNewsletter(null, form({ ...fields, customCode })));
+		assert.deepEqual(await save("<div></div>"), {
+			error: "Custom code, line 1: custom code takes <script>, <style>, <link> and <noscript> tags, not <div>.",
+		});
+		assert.equal((await m.Newsletter.findOne(scope).lean()).customCode, CODE, "nothing of it is saved");
+
+		const before = '<meta name="example-site-verification" content="abc123">';
+		await m.Newsletter.updateOne(scope, { $set: { customCode: before } });
+		assert.equal((await patch({ description: "Checked every week." })).status, 200);
+		assert.equal((await save(before)).ok, true);
+		const settings = await renderSettings(user);
+		assert.match(settings, /Line 1: meta tags are read before custom code runs, so this one would do nothing\./, "the Website page says what to fix");
+		assert.match(settings, /aria-invalid="true"/);
+	});
+
+	test("until the website is on its own domain, the Website page says the code isn't running yet and links to the domain", async () => {
+		const user = await customer("website-code-waiting@example.com");
+		const newsletter = await createNewsletter(user, { name: "Waiting notes", customCode: CODE });
+		const scope = { accountId: user.accountId, _id: newsletter.id };
+		let settings = await renderSettings(user);
+		assert.ok(
+			settings.includes(`Not running yet: your code runs on your own domain, never on ${newsletter.slug}.${SHARED_DOMAIN}, which other newsletters share.`)
+		);
+		assert.match(settings, /<a href="#own-domain"[^>]*>Add your domain<\/a>/);
+		assert.match(settings, /<section id="own-domain"/, "where the card to add it is");
+
+		await m.Newsletter.updateOne(scope, { $set: { websiteDomain: { host: "news.waiting.example.com" } } });
+		settings = await renderSettings(user);
+		assert.match(settings, /Not running yet: your code runs once news\.waiting\.example\.com is live\./);
+		assert.match(settings, /<a href="#own-domain"[^>]*>Finish setting it up<\/a>/);
+
+		await m.Newsletter.updateOne(scope, { $set: { archiveHost: "news.waiting.example.com" } });
+		settings = await renderSettings(user);
+		assert.doesNotMatch(settings, /Not running yet/);
+		assert.match(settings, /Goes in the head of every page of your website/);
+
+		await m.Newsletter.updateOne(scope, { $unset: { archiveHost: 1, websiteDomain: 1, customCode: 1 } });
+		assert.doesNotMatch(await renderSettings(user), /Not running yet/, "nothing to say without code");
+	});
+
+	test("a newsletter's website takes its own signups only, so its code can't sign people up to another", async () => {
+		const user = await customer("website-signups-host@example.com");
+		const own = await createNewsletter(user, { name: "Host notes" });
+		const other = await createNewsletter(user, { name: "Other notes" });
+		const subscribeOn = (host, slug, email) =>
+			runWithRequest({ headers: { host, "x-forwarded-for": "198.51.100.210" } }, () => m.archive.subscribe(null, form({ newsletter: slug, email })));
+
+		assert.deepEqual(await subscribeOn(`${own.slug}.${SHARED_DOMAIN}`, other.slug, "stranger@example.org"), {
+			error: "This newsletter is not taking signups",
+		});
+		assert.equal((await subscribeOn(`${own.slug}.${SHARED_DOMAIN}`, own.slug, "reader@example.org")).ok, true);
+		assert.equal((await subscribeOn("localhost:3000", other.slug, "app-reader@example.org")).ok, true, "the app's own pages take any");
+		const stranger = await m.Contact.findOne({ accountId: user.accountId, newsletterId: other.id, email: "stranger@example.org" }).lean();
+		assert.equal(stranger, null);
+	});
+});
+
+// What readers read as they sign up, in the owner's words and language (lib/reader-texts.js): on the website and on
+// every signup form, MailCheap's where the owner wrote none.
+describe("signup texts", () => {
+	const SPANISH = {
+		subscribe: "Suscribirme",
+		join: "Únete a {readers} lectores",
+		free: "Gratis, date de baja cuando quieras.",
+		subscribed: "¡Ya estás dentro!",
+		subscribedText: "El próximo número llega a tu bandeja.",
+		pending: "Revisa tu correo",
+		pendingText: "Haz clic en el enlace que te enviamos.",
+	};
+	const NONE = Object.fromEntries(Object.keys(SPANISH).map((key) => [key, null]));
+
+	test("read as one line and with the newsletter's count", () => {
+		assert.equal(joinSentences("You're in", "The next issue lands in your inbox."), "You're in. The next issue lands in your inbox.");
+		assert.equal(joinSentences("¡Ya estás dentro!", "Hasta pronto."), "¡Ya estás dentro! Hasta pronto.", "no period after one");
+		assert.equal(fillReaders("Únete a {readers} lectores", 1234), "Únete a 1,234 lectores");
+		assert.equal(fillReaders("Sé parte del club", 1234), "Sé parte del club", "the count is optional");
+		assert.deepEqual(getReaderTexts({ subscribe: "  ", join: " Únete " }), { ...READER_TEXT_DEFAULTS, join: "Únete" });
+	});
+
+	test("the Website page, the REST API and MCP save them, each left out kept and each cleared back to MailCheap's", async () => {
+		const user = await customer("website-texts@example.com");
+		const created = await createNewsletter(user, { name: "Notas de campo", texts: { subscribe: "Suscribirme" } });
+		assert.deepEqual(created.texts, { ...NONE, subscribe: "Suscribirme" });
+
+		const patch = (texts) => callApi("PATCH", `/api/v1/newsletters/${created.id}`, { key: user.key, body: { texts } });
+		const patched = await patch({ join: SPANISH.join, free: SPANISH.free });
+		assert.equal(patched.status, 200, JSON.stringify(patched.body));
+		assert.deepEqual(patched.body.texts, { ...NONE, subscribe: "Suscribirme", join: SPANISH.join, free: SPANISH.free }, "the texts a change leaves out stay");
+		assert.deepEqual((await patch({ free: null, join: "" })).body.texts, { ...NONE, subscribe: "Suscribirme" }, "null and empty go back to MailCheap's");
+		const tooLong = await patch({ subscribe: "x".repeat(READER_TEXT_LIMITS.subscribe + 1) });
+		assert.equal(tooLong.status, 400);
+		assert.equal(tooLong.body.error.code, "validation_failed");
+
+		const viaMcp = await callTool(user.key, "update_newsletter", { id: created.id, texts: { subscribed: SPANISH.subscribed } });
+		assert.equal(viaMcp.structuredContent.texts.subscribed, SPANISH.subscribed);
+
+		const fields = Object.fromEntries(Object.entries(SPANISH).map(([key, value]) => [`texts.${key}`, value]));
+		const saved = await as(user, () => m.newsletters.saveNewsletter(null, form({ id: created.id, section: "website", ...fields })));
+		assert.equal(saved.ok, true, JSON.stringify(saved));
+		const stored = await m.Newsletter.findOne({ accountId: user.accountId, _id: created.id }).lean();
+		assert.deepEqual(stored.texts, SPANISH);
+		assert.deepEqual(getNewsletterDraft({ newsletter: stored, domains: [] }).texts, SPANISH, "the page opens with them");
+
+		const editor = await renderEditor(user);
+		assert.match(editor, /Before they confirm/);
+		assert.match(editor, /name="texts\.subscribe"[^>]*value="Suscribirme"|value="Suscribirme"[^>]*name="texts\.subscribe"/);
+		assert.match(editor, /placeholder="Join \{readers\} readers"/, "MailCheap's text is the placeholder");
+
+		const other = await as(user, () => m.newsletters.saveNewsletter(null, form({ id: created.id, section: "general", name: "Notas", slug: created.slug })));
+		assert.equal(other.ok, true, JSON.stringify(other));
+		const kept = await m.Newsletter.findOne({ accountId: user.accountId, _id: created.id }).lean();
+		assert.deepEqual(kept.texts, SPANISH, "another section's page leaves them");
+	});
+
+	test("the website and every signup form show them, as text", async () => {
+		const user = await customer("website-texts-live@example.com");
+		const newsletter = await createNewsletter(user, { name: "Notas vivas", texts: SPANISH, requireConfirmation: true });
+		await sendFirstIssue(user, newsletter);
+
+		const pitch = (await findInLayout(newsletter.slug, m.ProviderSubscribe)).newsletter;
+		assert.deepEqual(pitch.texts, SPANISH, "every page's subscribe button and popup");
+		assert.equal(pitch.hasPendingHint, false, "MailCheap's English line goes with its own text only");
+		const html = renderToStaticMarkup(createElement(m.PitchSubscribe, { newsletter: pitch, readers: 1234 }));
+		for (const text of ["Únete a 1,234 lectores", "Suscribirme", SPANISH.free]) assert.ok(html.includes(text), text);
+		const small = renderToStaticMarkup(createElement(m.PitchSubscribe, { newsletter: pitch, readers: 12 }));
+		assert.ok(!small.includes("lectores") && small.includes("Notas vivas"), "a small list gets the name instead of its count");
+
+		const stored = await m.Newsletter.findOne({ accountId: user.accountId, _id: newsletter.id }).lean();
+		const frame = renderFormPage({ newsletter: stored, settings: getSignupForm(stored, newsletter.id), endpoint: "#" });
+		for (const text of ["¡Ya estás dentro!", "El próximo número llega a tu bandeja.", "Revisa tu correo", "Haz clic en el enlace que te enviamos."]) {
+			assert.ok(frame.includes(text), text);
+		}
+		assert.ok(!frame.includes("Promotions"));
+		assert.match(renderDonePage({ newsletter: stored, done: { result: "pending" } }), /<h1>Revisa tu correo<\/h1>/);
+		assert.match(renderDonePage({ newsletter: stored, done: { result: "subscribed" } }), /<h1>¡Ya estás dentro!<\/h1>/);
+
+		const escaped = renderFormPage({ newsletter: { ...stored, texts: { subscribedText: "<img src=x onerror=alert(1)>" } }, settings: getSignupForm(stored, newsletter.id), endpoint: "#" });
+		assert.ok(escaped.includes("&lt;img src=x onerror=alert(1)&gt;") && !escaped.includes("<img src=x"), "an owner's text is never HTML");
+		const english = renderFormPage({ newsletter: { ...stored, texts: {} }, settings: getSignupForm(stored, newsletter.id), endpoint: "#" });
+		for (const text of ["You&#39;re in", "Check your inbox", "Promotions"]) assert.ok(english.includes(text), text);
 	});
 });

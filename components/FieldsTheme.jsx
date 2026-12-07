@@ -1,18 +1,37 @@
 "use client";
 
 import { useId, useState } from "react";
-import { CircleAlert } from "lucide-react";
+import { CircleAlert, Mail, Moon, Sun, SunMoon } from "lucide-react";
 import LinkHelp from "@/components/LinkHelp";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getContrast, normalizeHexColor } from "@/lib/colors";
 import { THEME_FONTS, getFont, getFontStack } from "@/lib/theme-fonts";
-import { HEADING_WEIGHTS, RADIUS_OPTIONS, SHADOW_OPTIONS, SPACING_OPTIONS, THEME_COLOR_KEYS } from "@/lib/themes";
+import {
+	APPEARANCE_OPTIONS,
+	COLOR_GROUPS,
+	EMAIL_ALIGN_OPTIONS,
+	HEADING_WEIGHTS,
+	RADIUS_OPTIONS,
+	SHADOW_OPTIONS,
+	SPACING_OPTIONS,
+	THEME_COLOR_KEYS,
+	THEME_MODES,
+} from "@/lib/themes";
 import { cn } from "@/lib/utils";
 
-// The customizer's controls, on a theme's full values (FormTheme's draft): colors, fonts and shapes.
-export default function FieldsTheme({ values, onChange }) {
+// The customizer's controls, on a theme's full values (FormTheme's draft): who gets which colors, the colors, fonts,
+// shapes and where emails sit. On auto, the light and the dark colors show together, each row named after its mode and
+// the one the preview shows (shownMode) marked, and editing one calls onModeEdit, for the preview to show its mode. The
+// colors of one mode for everyone go unnamed: the appearance above them says which. Alignment only shows in emails: a
+// pick calls onEmailChange, for the preview to show one.
+export default function FieldsTheme({ values, onChange, shownMode, onModeEdit, onEmailChange }) {
 	const headingFont = getFont(values.fonts.heading);
-	const isLowContrast = getContrast(values.colors.text, values.colors.background) < 4.5;
+	const isAuto = values.appearance === "auto";
+	const modes = isAuto ? THEME_MODES : [values.appearance];
+	const lowContrastModes = modes.filter((mode) => {
+		const { text, background } = values[COLOR_GROUPS[mode]];
+		return getContrast(text, background) < 4.5;
+	});
 
 	function set(key, value) {
 		onChange({ ...values, [key]: value });
@@ -34,16 +53,75 @@ export default function FieldsTheme({ values, onChange }) {
 
 	return (
 		<div className="flex flex-col divide-y divide-border/60">
+			<Group label="Appearance">
+				<Segmented
+					label="Appearance"
+					value={values.appearance}
+					onChange={(appearance) => set("appearance", appearance)}
+					options={APPEARANCE_OPTIONS.map((appearance) => {
+						const { label, icon: Icon } = APPEARANCES[appearance];
+						return {
+							value: appearance,
+							label,
+							content: (
+								<span className="flex items-center gap-1.5 text-sm font-medium">
+									<Icon className="size-4" aria-hidden="true" />
+									{label}
+								</span>
+							),
+						};
+					})}
+				/>
+				<p className="mt-2.5 text-xs text-pretty text-muted-foreground">
+					{APPEARANCES[values.appearance].hint} <LinkHelp article="design" section="dark-mode" />
+				</p>
+			</Group>
 			<Group label="Colors">
-				<div className="grid grid-cols-3 gap-2">
-					{THEME_COLOR_KEYS.map((key) => (
-						<SwatchColor key={key} label={COLOR_LABELS[key]} value={values.colors[key]} onChange={(color) => setGroup("colors", key, color)} />
-					))}
+				<div className={cn("grid", isAuto ? "grid-cols-[3.25rem_repeat(3,minmax(0,1fr))]" : "grid-cols-3")}>
+					<div aria-hidden="true" className="col-span-full grid grid-cols-subgrid pb-1">
+						{THEME_COLOR_KEYS.map((key) => (
+							<span key={key} className={cn("text-center text-xs text-muted-foreground", isAuto && "first:col-start-2")}>
+								{COLOR_LABELS[key]}
+							</span>
+						))}
+					</div>
+					{modes.map((mode) => {
+						const group = COLOR_GROUPS[mode];
+						const { label, icon: Icon } = MODES[mode];
+						return (
+							<div
+								key={mode}
+								role="group"
+								aria-label={`${label} colors`}
+								className={cn(
+									"col-span-full grid grid-cols-subgrid items-center rounded-xl transition-colors duration-150",
+									isAuto && mode === shownMode && "bg-muted/60"
+								)}
+							>
+								{isAuto && (
+									<span className="flex items-center gap-1.5 pl-2 text-xs font-medium">
+										<Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+										{label}
+									</span>
+								)}
+								{THEME_COLOR_KEYS.map((key) => (
+									<SwatchColor
+										key={key}
+										label={`${label} ${COLOR_LABELS[key].toLowerCase()}`}
+										value={values[group][key]}
+										onChange={(color) => setGroup(group, key, color)}
+										onEdit={() => onModeEdit(mode)}
+									/>
+								))}
+							</div>
+						);
+					})}
 				</div>
-				{isLowContrast && (
+				{lowContrastModes.length > 0 && (
 					<p className="mt-3 flex items-center gap-1.5 text-xs text-amber-600 animate-enter dark:text-amber-400">
 						<CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
 						Text and page are hard to tell apart
+						{isAuto && ` in ${lowContrastModes.map((mode) => MODES[mode].label.toLowerCase()).join(" and ")}`}
 					</p>
 				)}
 			</Group>
@@ -121,39 +199,91 @@ export default function FieldsTheme({ values, onChange }) {
 					}))}
 				/>
 			</Group>
+			<Group
+				label="Alignment"
+				action={
+					<span className="flex items-center gap-1 text-xs text-muted-foreground">
+						<Mail className="size-3.5" aria-hidden="true" />
+						Emails only
+					</span>
+				}
+			>
+				<Segmented
+					label="Email alignment"
+					value={values.emailAlign}
+					onChange={(emailAlign) => {
+						set("emailAlign", emailAlign);
+						onEmailChange();
+					}}
+					options={EMAIL_ALIGN_OPTIONS.map((align) => ({
+						value: align,
+						label: OPTION_LABELS[align],
+						content: (
+							<span className="flex items-center gap-2 text-sm font-medium">
+								<span
+									aria-hidden="true"
+									className={cn(
+										"flex h-4 w-6 rounded-[3px] p-[3px] shadow-[inset_0_0_0_1.5px_currentColor]",
+										align === "left" ? "justify-start" : "justify-center"
+									)}
+								>
+									<span className="flex w-2.5 flex-col justify-center gap-[2px]">
+										{["w-full", "w-full", "w-2/3"].map((width, line) => (
+											<span key={line} className={cn("h-[1.5px] rounded-full bg-current", width)} />
+										))}
+									</span>
+								</span>
+								{OPTION_LABELS[align]}
+							</span>
+						),
+					}))}
+				/>
+			</Group>
 		</div>
 	);
 }
 
-function Group({ label, children }) {
+function Group({ label, action, children }) {
 	const id = useId();
 	return (
 		<div role="group" aria-labelledby={id} className="py-4 first:pt-0 last:pb-0">
-			<p id={id} className="mb-2.5 text-xs font-medium text-muted-foreground">
-				{label}
-			</p>
+			<div className="mb-2.5 flex min-h-5 items-center justify-between gap-3">
+				<p id={id} className="text-xs font-medium text-muted-foreground">
+					{label}
+				</p>
+				{action}
+			</div>
 			{children}
 		</div>
 	);
 }
 
-// The swatch opens the system's color picker; the code under it takes a pasted hex color.
-function SwatchColor({ label, value, onChange }) {
+// The swatch opens the system's color picker; the code under it takes a pasted hex color. onEdit: either was pressed,
+// focused or changed. Safari doesn't focus a color input it opens.
+function SwatchColor({ label, value, onChange, onEdit }) {
 	const [text, setText] = useState(null);
+
+	function change(color) {
+		onChange(color);
+		onEdit();
+	}
 
 	function commit() {
 		const color = normalizeHexColor(text);
-		if (color) onChange(color);
+		if (color) change(color);
 		setText(null);
 	}
 
 	return (
-		<div className="flex flex-col items-center gap-1.5 rounded-xl p-2 transition-colors duration-150 hover:bg-muted/60">
-			<label className="relative block size-10 cursor-pointer rounded-full shadow-border transition-transform duration-150 ease-out active:scale-[0.96]" style={{ background: value }}>
+		<div
+			onPointerDown={onEdit}
+			onFocus={onEdit}
+			className="flex flex-col items-center gap-1.5 rounded-xl px-0.5 py-2 transition-colors duration-150 hover:bg-muted"
+		>
+			<label className="relative block size-9 cursor-pointer rounded-full shadow-border transition-transform duration-150 ease-out active:scale-[0.96]" style={{ background: value }}>
 				<span className="sr-only">{label}</span>
-				<input type="color" value={value} onChange={(event) => onChange(event.target.value)} className="absolute inset-0 size-full cursor-pointer opacity-0" />
+				<input type="color" value={value} onChange={(event) => change(event.target.value)} className="absolute inset-0 size-full cursor-pointer opacity-0" />
 			</label>
-			<span className="text-xs font-medium">{label}</span>
 			<input
 				value={text ?? value}
 				aria-label={`${label} hex code`}
@@ -165,7 +295,7 @@ function SwatchColor({ label, value, onChange }) {
 					event.preventDefault();
 					commit();
 				}}
-				className="w-[4.75rem] rounded-md bg-transparent px-1 text-center font-mono text-[11px] text-muted-foreground uppercase outline-none focus-visible:bg-background focus-visible:text-foreground focus-visible:shadow-border"
+				className="w-full max-w-[4.75rem] rounded-md bg-transparent px-1 text-center font-mono text-[11px] text-muted-foreground uppercase outline-none focus-visible:bg-background focus-visible:text-foreground focus-visible:shadow-border"
 			/>
 		</div>
 	);
@@ -227,7 +357,7 @@ export function Segmented({ label, value, options, onChange, size = "default" })
 						onKeyDown={(event) => move(event, index)}
 						className={cn(
 							"grid flex-1 place-items-center text-muted-foreground transition-[color,background-color,box-shadow,scale] duration-150 ease-out outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-30",
-							isSmall ? "rounded-md px-3 text-sm font-medium" : "h-9 rounded-lg",
+							isSmall ? "rounded-md px-3 text-sm font-medium whitespace-nowrap" : "h-9 rounded-lg",
 							isChecked && "bg-background text-foreground shadow-border"
 						)}
 					>
@@ -240,6 +370,12 @@ export function Segmented({ label, value, options, onChange, size = "default" })
 }
 
 const COLOR_LABELS = { background: "Page", text: "Text", accent: "Accent" };
+const APPEARANCES = {
+	auto: { label: "Auto", icon: SunMoon, hint: "Each reader sees light or dark, as their device is set." },
+	light: { label: "Light", icon: Sun, hint: "Everyone sees the light colors, on your website and in emails." },
+	dark: { label: "Dark", icon: Moon, hint: "Everyone sees the dark colors, on your website and in emails." },
+};
+const MODES = { light: { label: "Light", icon: Sun }, dark: { label: "Dark", icon: Moon } };
 const FONT_LABELS = { heading: "Headings", body: "Text" };
 const OPTION_LABELS = {
 	none: "None",
@@ -253,6 +389,8 @@ const OPTION_LABELS = {
 	compact: "Compact",
 	comfortable: "Comfortable",
 	spacious: "Spacious",
+	left: "Left",
+	center: "Center",
 };
 const CORNER_PREVIEWS = { none: "0px", small: "3px", medium: "6px", large: "9px", full: "14px" };
 const SHADOW_PREVIEWS = {

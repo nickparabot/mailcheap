@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import AvatarNewsletter from "@/components/AvatarNewsletter";
 import BadgeDate from "@/components/BadgeDate";
 import BadgeViews from "@/components/BadgeViews";
+import BylineAuthor from "@/components/BylineAuthor";
 import CardIssue from "@/components/CardIssue";
 import FrameIssue from "@/components/FrameIssue";
 import LinksShare from "@/components/LinksShare";
@@ -9,9 +10,9 @@ import PitchSubscribe from "@/components/PitchSubscribe";
 import ScriptJsonLd from "@/components/ScriptJsonLd";
 import TrackView from "@/components/TrackView";
 import TriggerSubscribe from "@/components/TriggerSubscribe";
-import { getArchiveAuthor } from "@/lib/archive-author";
+import { loadArchiveAuthor } from "@/lib/archive-author";
 import { renderIssueBody } from "@/lib/archive-content";
-import { countReaders, getArchiveIssue, getArchiveNewsletter, listArchiveIssues } from "@/lib/archive-data";
+import { countReaders, getArchiveIssue, getArchiveNewsletter, listArchiveIssues, toSubscribePitch } from "@/lib/archive-data";
 import { getArchiveUrls } from "@/lib/archive-hosts";
 import { getIssueDate } from "@/lib/archive-issues";
 import { getIssueSeo } from "@/lib/archive-seo";
@@ -27,18 +28,20 @@ async function getIssuePage(params) {
 	const { slug, post } = await params;
 	const newsletter = await getArchiveNewsletter(slug);
 	const issue = newsletter && (await getArchiveIssue(newsletter, post));
-	return issue ? { newsletter, issue } : null;
+	if (!issue) return null;
+	const author = await loadArchiveAuthor(newsletter);
+	return { newsletter, issue, author };
 }
 
 export async function generateMetadata({ params }) {
 	const page = await getIssuePage(params);
-	return page ? getIssueSeo(page.newsletter, page.issue).metadata : {};
+	return page ? getIssueSeo(page.newsletter, page.issue, undefined, page.author).metadata : {};
 }
 
 export default async function IssuePage({ params }) {
 	const page = await getIssuePage(params);
 	if (!page) notFound();
-	const { newsletter, issue } = page;
+	const { newsletter, issue, author } = page;
 
 	const [more, readers] = await Promise.all([
 		listArchiveIssues(newsletter, { limit: 3, excludeId: issue._id }),
@@ -48,17 +51,11 @@ export default async function IssuePage({ params }) {
 	const body = renderIssueBody(issue);
 	const date = getIssueDate(issue);
 	const views = issue.webViews ?? 0;
-	const author = getArchiveAuthor(newsletter);
-	const pitch = {
-		name: newsletter.name,
-		slug: newsletter.slug,
-		imageUrl: newsletter.imageUrl,
-		description: newsletter.description,
-	};
+	const pitch = toSubscribePitch(newsletter);
 
 	return (
 		<>
-			<ScriptJsonLd data={getIssueSeo(newsletter, issue).jsonLd} />
+			<ScriptJsonLd data={getIssueSeo(newsletter, issue, undefined, author).jsonLd} />
 			<article className="mx-auto max-w-2xl px-5 pt-12 sm:pt-16">
 				<header className="animate-enter">
 					<h1 className="text-4xl font-theme-heading text-balance sm:text-[2.75rem] sm:leading-[1.1]">
@@ -69,18 +66,22 @@ export default async function IssuePage({ params }) {
 					)}
 					<div className="mt-6 flex items-center justify-between gap-4">
 						<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground tabular-nums">
-							<a
-								href={urls.author(author.slug)}
-								rel="author"
-								className="flex min-w-0 items-center gap-2 font-medium text-foreground transition-opacity duration-150 hover:opacity-75"
-							>
-								<AvatarNewsletter
-									newsletter={{ name: author.name, imageUrl: author.imageUrl }}
-									size={24}
-									className="rounded-full"
-								/>
-								<span className="truncate">{author.name}</span>
-							</a>
+							{issue.author ? (
+								<BylineAuthor author={issue.author} />
+							) : (
+								<a
+									href={urls.author(author.slug)}
+									rel="author"
+									className="flex min-w-0 items-center gap-2 font-medium text-foreground transition-opacity duration-150 hover:opacity-75"
+								>
+									<AvatarNewsletter
+										newsletter={{ name: author.name, imageUrl: author.imageUrl }}
+										size={24}
+										className="rounded-full"
+									/>
+									<span className="truncate">{author.name}</span>
+								</a>
+							)}
 							{date && <BadgeDate date={date} />}
 							{views > 0 && <BadgeViews views={views} />}
 						</div>

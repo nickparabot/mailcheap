@@ -2,209 +2,145 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import {
 	formatPaceTime,
-	getAllowance,
-	getBatchStarts,
-	getGrowth,
+	getDayStart,
+	getGmailBatchStarts,
+	getGmailDayCap,
+	getGmailDays,
+	getHourCap,
 	getPace,
-	getPaceHours,
-	getPaceRoom,
-	getProvenEmails,
-	getSendHours,
-	getSenderDayEmails,
-	getSenderHours,
+	getRestartCap,
 	getSenderMs,
 	getSenderPace,
-	getSpreadEnd,
-	getWarmup,
-	getWarmupDay,
-	isSenderPaced,
+	sortGmailLine,
 } from "../lib/send-spread.js";
-import { activate, as, catchRedirect, endSenderWarmup, form, jsonRequest, platformEmails, proveVolume, signIn, startTestApp } from "./helpers/app.mjs";
+import { activate, addAuthor, as, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
 import { published } from "./stubs/qstash.mjs";
 
-const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
 const CLOUD = { MAILCHEAP_CLOUD: "true" };
+const now = new Date("2026-10-13T12:00:00Z");
+const at = (hours) => new Date(now.getTime() + hours * HOUR_MS);
 
-test("the warm-up runs 30 days from the first campaign, on MailCheap Cloud only", () => {
-	const now = new Date("2026-10-13T12:00:00Z");
-	assert.equal(getWarmupDay({}, now), 0, "before the first campaign");
-	assert.equal(getWarmupDay({ spreadUntil: getSpreadEnd(now) }, now), 1, "the first campaign was just now");
-	assert.equal(getWarmupDay({ spreadUntil: getSpreadEnd(new Date("2026-10-11T00:00:00Z")) }, now), 3, "two and a half days in");
-	assert.equal(getWarmupDay({ spreadUntil: "2026-10-13T13:00:00.000Z" }, now), 30, "its last hour, from a serialized date");
-	assert.equal(getWarmupDay({ spreadUntil: now }, now), null, "over, or ended by an admin");
-	assert.equal(getSpreadEnd(now).toISOString(), "2026-11-12T12:00:00.000Z");
-
-	assert.deepEqual(getWarmup({}, { now, env: CLOUD }), { days: 30, day: 0, hasStarted: false, progress: 0, endsAt: null });
-	const started = getWarmup({ spreadUntil: getSpreadEnd(new Date("2026-10-11T00:00:00Z")) }, { now, env: CLOUD });
-	assert.deepEqual([started.day, started.hasStarted, started.endsAt], [3, true, "2026-11-10T00:00:00.000Z"]);
-	assert.ok(Math.abs(started.progress - 2.5 / 30) < 1e-9);
-	assert.equal(getWarmup({ spreadUntil: now }, { now, env: CLOUD }), null);
-	assert.equal(getWarmup({}, { now, env: { MAILCHEAP_CLOUD: "" } }), null, "no warm-up on a self-hosted server");
-	assert.equal(getPace({}, { proven: 0, now, env: { MAILCHEAP_CLOUD: "" } }), null, "which sends at full speed");
+test("a domain's Gmail day: 2,000 on its first, then twice its best day of the last 45, half again as many past 16,000", () => {
+	assert.deepEqual(getGmailDayCap([]), { cap: 2000, best: 0, floor: 2000 });
+	assert.equal(getGmailDayCap([{ sent: 1500 }]).cap, 3000);
+	assert.equal(getGmailDayCap([{ sent: 9000 }, { sent: 3000 }]).cap, 18_000, "its best day, not its last");
+	assert.equal(getGmailDayCap([{ sent: 300 }]).cap, 2000, "never under where it started");
+	assert.equal(getGmailDayCap([{ sent: 16_000 }]).cap, 32_000);
+	assert.equal(getGmailDayCap([{ sent: 20_000 }]).cap, 32_000, "a better day never lowers the next one");
+	assert.equal(getGmailDayCap([{ sent: 40_000 }]).cap, 60_000);
+	assert.equal(getGmailDayCap([{ sent: 900 }], { floor: 50_000 }).cap, 50_000, "an admin's start");
 });
 
-test("a send can be 2 times its proven volume on the warm-up's first day, 5 times by its last day and after it, 200 emails at least", () => {
-	assert.equal(getGrowth(0), 2, "before the first campaign");
-	assert.equal(getGrowth(1), 2);
-	assert.ok(Math.abs(getGrowth(15) - (2 + (3 * 14) / 29)) < 1e-9, "a little more each day");
-	assert.equal(getGrowth(30), 5);
-	assert.equal(getGrowth(null), 5, "after the warm-up");
-	assert.equal(getAllowance({ proven: 0, day: 1 }), 200);
-	assert.equal(getAllowance({ proven: 30, day: null }), 200);
-	assert.equal(getAllowance({ proven: 1000, day: 1 }), 2000);
-	assert.equal(getAllowance({ proven: 1000, day: null }), 5000);
+test("a day Gmail answered badly isn't a best day: the next ones start again from half of it", () => {
+	assert.deepEqual(getGmailDayCap([{ sent: 8000 }, { sent: 6000, isBad: true }]), { cap: 3000, best: 0, floor: 3000 });
+	assert.equal(getGmailDayCap([{ sent: 8000 }, { sent: 6000, isBad: true }, { sent: 3000 }]).cap, 6000);
+	assert.equal(getRestartCap(100), 200, "never under BACKOFF.minFirstDay");
 });
 
-test("small sends go out at once on day 1; bigger ones over 4 hours plus 4 for each doubling, 72 at most", () => {
-	const dayOne = { proven: 0, day: 1 };
-	assert.equal(getSendHours({ emails: 2, ...dayOne }), 0, "2 contacts don't wait");
-	assert.equal(getSendHours({ emails: 200, ...dayOne }), 0);
-	assert.equal(getSendHours({ emails: 400, ...dayOne }), 8, "twice what goes at full speed");
-	assert.equal(getSendHours({ emails: 10_000, ...dayOne }), 27);
-	assert.equal(getSendHours({ emails: 40, recent: 10_000, ...dayOne }), 0, "one batch always goes at once");
-	assert.equal(getSendHours({ emails: 50_000_000, ...dayOne }), 72, "3 days at most");
-	assert.equal(getSendHours({ emails: 2000, proven: 1000, day: 1 }), 0, "twice what it proved, on day 1");
-	assert.equal(getSendHours({ emails: 3000, proven: 1000, day: 1 }), 7, "3 times");
-});
-
-test("the warm-up can't be gamed: tiny sends prove nothing, and a send split in small ones keeps one pace", () => {
-	assert.equal(getSendHours({ emails: 10_000, recent: 5, proven: 0, day: 1 }), 27, "10,000 right after five 1-recipient sends");
-	assert.equal(getSendHours({ emails: 10_000, proven: 1, day: 5 }), 27, "or days after them");
-	assert.equal(getSendHours({ emails: 10_000, proven: 1, day: null }), 27, "or past day 30");
-	assert.equal(
-		getSendHours({ emails: 200, recent: 200, proven: 0, day: 1 }),
-		getSendHours({ emails: 400, proven: 0, day: 1 }),
-		"200 more right after 200 go out like one send of 400"
-	);
-	assert.equal(getSendHours({ emails: 4000, recent: 6000, proven: 1000, day: null }), 8, "a send beside others counts with them");
-});
-
-test("after the warm-up, a send up to 5 times its proven volume goes at full speed; a jump far over it is paced", () => {
-	assert.equal(getSendHours({ emails: 5000, proven: 1000, day: null }), 0);
-	assert.equal(getSendHours({ emails: 10_000, proven: 1000, day: null }), 8, "10 times");
-	assert.equal(getSendHours({ emails: 100_000, proven: 1000, day: null }), 22, "100 times");
-	assert.equal(getSendHours({ emails: 10_000, proven: 0, day: null }), 27, "nothing proven in 60 days");
-});
-
-test("proven volume: the largest campaign of the last 60 days under the pause level, a day after it went out", () => {
-	const now = new Date("2026-10-13T12:00:00Z");
-	const ago = (hours) => new Date(now.getTime() - hours * HOUR_MS);
-	const sent = (count, at, extra = {}) => ({ stats: { sent: count, ...extra }, finishedAt: at });
-	assert.equal(getProvenEmails([], now), 0);
-	assert.equal(getProvenEmails([sent(1000, ago(48)), sent(3000, ago(30)), sent(800, ago(200))], now), 3000);
-	assert.equal(getProvenEmails([sent(5000, ago(12))], now), 0, "its bounces and complaints are still coming in");
-	assert.equal(getProvenEmails([sent(5000, ago(61 * 24))], now), 0, "older than 60 days");
-	assert.equal(getProvenEmails([sent(1000, ago(48), { bounced: 25 })], now), 0, "2.5% bounces");
-	assert.equal(getProvenEmails([sent(1000, ago(48), { complained: 2 })], now), 0, "0.2% complaints");
-	assert.equal(getProvenEmails([sent(1000, ago(48), { bounced: 4, complained: 1 })], now), 1000, "a few bounces and one complaint");
-	assert.equal(
-		getProvenEmails([{ stats: { sent: 900 }, lastChance: { sent: 100 }, sentAt: ago(72) }], now),
-		1000,
-		"last-chance emails count, and a campaign from before finishedAt goes by sentAt"
-	);
-	assert.equal(getProvenEmails([{ stats: { sent: 1000 }, sentAt: ago(30 * 24), finishedAt: ago(2) }], now), 0, "a step that just went out");
-});
-
-test("the dashboard adds a first send's 3-hour check to a paced send's hours, and says how much goes out at once", () => {
-	const dayOne = { proven: 0, recent: 0, warmup: { day: 1 } };
-	assert.equal(getPaceHours(dayOne, { emails: 2 }), 0);
-	assert.equal(getPaceHours(dayOne, { emails: 10_000, newContacts: 10_000 }), 30, "27 hours, and the check");
-	assert.equal(getPaceHours(dayOne, { emails: 10_000 }), 27, "nobody new");
-	assert.equal(getPaceHours({ proven: 1000, recent: 0, warmup: null }, { emails: 5000, newContacts: 5000 }), 0, "a first send at full speed");
-	assert.equal(getPaceHours(null, { emails: 10_000 }), 0, "self-hosted");
-	assert.equal(getPaceRoom({ proven: 1000, recent: 300, warmup: { day: 1 } }), 1700);
-	assert.equal(getPaceRoom({ proven: 0, recent: 300, warmup: { day: 1 } }), 50, "one batch always goes at once");
-});
-
-test("batches start evenly over the spread, the first right away and the last at its end", () => {
-	const now = Date.parse("2026-10-13T12:00:00Z");
-	const seconds = (hours) => Math.floor((now + hours * HOUR_MS) / 1000);
-	assert.deepEqual(getBatchStarts(5, 8 * HOUR_MS, now), [null, seconds(2), seconds(4), seconds(6), seconds(8)]);
-	assert.deepEqual(getBatchStarts(1, 8 * HOUR_MS, now), [null], "one batch goes at once");
-	assert.deepEqual(getBatchStarts(3, 0, now), [null, null, null], "no spread, back to back");
-	assert.deepEqual(getBatchStarts(0, 8 * HOUR_MS, now), []);
-});
-
-const near = (actual, expected, why) => assert.ok(Math.abs(actual - expected) < 1000, `${why ?? ""} ${actual} vs ${expected}`);
-
-test("a new domain's first week: 1,000 emails its first day, twice as many each day after, each day's spread over it", () => {
-	const now = new Date("2026-10-23T12:00:00Z");
-	const at = (hours) => new Date(now.getTime() + hours * HOUR_MS);
+test("an hour sends at most an eighth of its day, never under 1,000, spread evenly over it", () => {
+	assert.deepEqual([getHourCap(2000), getHourCap(8000), getHourCap(16_000), getHourCap(64_000)], [1000, 1000, 2000, 8000]);
 	const fresh = getSenderPace({}, { now, env: CLOUD });
-	assert.deepEqual(fresh, { day: 1, intoDayMs: 0, waitMs: 0, firstDay: 1000, inFlight: 0 }, "a domain that never sent starts with this send");
-	assert.deepEqual(getSenderPace({ startedAt: at(-30) }, { now, env: CLOUD }), { day: 2, intoDayMs: 6 * HOUR_MS, waitMs: 0, firstDay: 1000, inFlight: 0 });
-	assert.equal(getSenderPace({ startedAt: at(-7 * 24) }, { now, env: CLOUD }), null, "past its week");
-	assert.equal(getSenderPace({}, { now, env: { MAILCHEAP_CLOUD: "" } }), null, "a self-hosted server sends at full speed");
-	const restart = getSenderPace({ startedAt: at(6), firstDay: 6000 }, { now, env: CLOUD });
-	assert.deepEqual([restart.day, restart.waitMs, restart.firstDay], [1, 6 * HOUR_MS, 6000], "a back-off's warm-up, starting in 6 hours");
-
-	assert.deepEqual([1, 2, 3, 7].map((day) => getSenderDayEmails(fresh, day)), [1000, 2000, 4000, 64_000]);
-	assert.equal(getSenderMs(fresh, 200), 0, "the first 200 at once");
-	near(getSenderMs(fresh, 700), 12 * HOUR_MS, "500 more: half of the first day's 1,000");
-	near(getSenderMs(fresh, 1200), 24 * HOUR_MS);
-	near(getSenderMs(fresh, 2200), 36 * HOUR_MS, "then 2,000 over the second day");
-	near(getSenderMs({ ...fresh, inFlight: 500 }, 200), 12 * HOUR_MS, "after what the newsletter's other sends still have to send");
-	near(getSenderMs(getSenderPace({ startedAt: at(-18) }, { now, env: CLOUD }), 1200), 15 * HOUR_MS, "250 in its first day's last 6 hours, then 750 of its second day's 2,000");
-	assert.equal(getSenderMs(restart, 0), 6 * HOUR_MS, "nothing before a back-off's warm-up starts");
-	assert.equal(getSenderMs(fresh, 1_000_000), 7 * 24 * HOUR_MS, "past its week, the rest at once");
-	assert.equal(getSenderMs(null, 1_000_000), 0, "a domain past its week");
-	assert.equal(getSenderHours(fresh, 15_000), 96, "15,000 over 4 days");
-	assert.equal(getSenderHours(fresh, 200), 0);
+	assert.equal(getSenderMs(fresh, 0), 0);
+	assert.equal(getSenderMs(fresh, 500), 30 * MINUTE_MS, "the hour's 1,000 spread over it");
+	assert.equal(getSenderMs(fresh, 1000), HOUR_MS, "then the next hour's");
+	assert.equal(getSenderMs(fresh, 2000), 12 * HOUR_MS, "past the day's 2,000, the next UTC day");
+	assert.equal(getSenderMs(fresh, 3000), 13 * HOUR_MS, "whose 4,000 go 1,000 an hour too");
+	const busy = getSenderPace({ sentToday: 1500, sentThisHour: 300, inFlight: 200 }, { now, env: CLOUD });
+	assert.equal(getSenderMs(busy, 0), 30 * MINUTE_MS, "after this hour's 300 and the 200 another send has queued");
+	assert.equal(getSenderMs(busy, 300), 12 * HOUR_MS, "today's 2,000 are used");
+	assert.equal(getSenderMs(null, 10_000), 0, "nothing holds Gmail back");
+	assert.equal(getSenderPace({}, { now, env: { MAILCHEAP_CLOUD: "" } }), null, "a self-hosted server");
 });
 
-test("batches never start before a new domain may send them, and the slower pace wins", () => {
-	const now = Date.parse("2026-10-23T12:00:00Z");
-	const seconds = (hours) => Math.floor((now + hours * HOUR_MS) / 1000);
-	const fresh = getSenderPace({}, { now: new Date(now), env: CLOUD });
+test("each batch of Gmail readers starts at its first email's time", () => {
+	const starts = getGmailBatchStarts(42, getSenderPace({}, { now, env: CLOUD }));
+	const seconds = (ms) => (now.getTime() + ms) / 1000;
+	assert.equal(starts[0], null, "the first at once");
 	assert.deepEqual(
-		getBatchStarts(8, 0, now, fresh),
-		[null, null, null, null, null, seconds(1.2), seconds(2.4), seconds(3.6)],
-		"200 at once, then 50 every 1.2 hours: 1,000 a day"
+		[starts[1], starts[19], starts[20], starts[40], starts[41]],
+		[seconds(3 * MINUTE_MS), seconds(57 * MINUTE_MS), seconds(HOUR_MS), seconds(12 * HOUR_MS), seconds(12 * HOUR_MS + 3 * MINUTE_MS)]
 	);
-	assert.deepEqual(getBatchStarts(3, 8 * HOUR_MS, now, fresh), [null, seconds(4), seconds(8)], "the account's spread, when it's slower");
-	assert.equal(getBatchStarts(8, 2 * HOUR_MS, now, fresh).at(-1), seconds(3.6), "the domain's, when it is");
+	assert.ok(starts.slice(1).every((start, index) => index === 0 || start >= starts[index]), "in order");
+	const restart = getSenderPace({ cap: 1000, floor: 1000, resumeAt: at(6) }, { now, env: CLOUD });
+	assert.equal(getGmailBatchStarts(1, restart)[0], seconds(6 * HOUR_MS), "after a back-off's wait");
 });
 
-test("the dashboard says when a new domain, more than the account, sets the pace, in days past 2", () => {
-	const fresh = getSenderPace({}, { now: new Date(), env: CLOUD });
-	const trusted = { proven: 10_000, recent: 0, warmup: null };
-	assert.equal(getPaceHours({ ...trusted, sender: fresh }, { emails: 200 }), 0, "200 at once");
-	assert.equal(getPaceHours({ ...trusted, sender: fresh }, { emails: 1200 }), 23);
-	assert.equal(getPaceHours({ ...trusted, sender: null }, { emails: 1200 }), 0, "a domain past its week");
-	assert.equal(isSenderPaced({ ...trusted, sender: fresh }, 1200), true);
-	assert.equal(isSenderPaced({ ...trusted, sender: null }, 1200), false);
-	const newAccount = { proven: 0, recent: 0, warmup: { day: 1 } };
-	assert.equal(getPaceHours({ ...newAccount, sender: fresh }, { emails: 10_000 }), 81, "the domain's 81 hours over the account's 27");
-	assert.equal(isSenderPaced({ ...newAccount, sender: fresh }, 300), false, "the account's 7 hours over the domain's 2");
-	assert.equal(getPace({}, { sender: {}, env: CLOUD }).sender.day, 1);
-	assert.equal(getPace({}, { env: CLOUD }).sender, null, "a page that doesn't say which newsletter");
-	assert.deepEqual([formatPaceTime(27), formatPaceTime(47), formatPaceTime(81)], ["27 hours", "47 hours", "about 3 days"]);
+test("a domain's Gmail line: readers, then the others emailed, new contacts and last-chance emails, first come first served", () => {
+	const email = (name, fields) => ({ name, kind: "campaign", at: null, sendIndex: 0, index: 0, ...fields });
+	const line = sortGmailLine([
+		email("last chance", { kind: "last-chance", at: 0 }),
+		email("new contact", { firstSend: true, at: 0 }),
+		email("other, joining", { sendIndex: 1 }),
+		email("other, in line", { at: 5 * HOUR_MS, index: 3 }),
+		email("reader, joining", { isReader: true, sendIndex: 1 }),
+		email("reader, in line later", { isReader: true, at: 2 * HOUR_MS }),
+		email("reader, in line", { isReader: true, at: 0, index: 1 }),
+		email("reader, joining, older send", { isReader: true, index: 9 }),
+	]);
+	assert.deepEqual(
+		line.map(({ name }) => name),
+		["reader, in line", "reader, in line later", "reader, joining, older send", "reader, joining", "other, in line", "other, joining", "new contact", "last chance"]
+	);
 });
 
-describe("sends earn their pace", () => {
+test("the dashboard says how many Gmail readers get a send today and on the next days", () => {
+	const fresh = getSenderPace({ domain: "news.example.org" }, { now, env: CLOUD });
+	assert.deepEqual(getGmailDays(fresh, 6103).days, [2000, 4000, 103]);
+	assert.deepEqual(getGmailDays(fresh, 2000), { days: null, lastMs: HOUR_MS + 999 * 3600 }, "all of them today");
+	assert.equal(getGmailDays(null, 6103), null);
+	assert.deepEqual(getGmailDays(getSenderPace({ sentToday: 1800 }, { now, env: CLOUD }), 500).days, [200, 300]);
+	assert.deepEqual(getGmailDays(getSenderPace({ sentToday: 2000 }, { now, env: CLOUD }), 500).days, [0, 500], "today's are used");
+	const restart = getSenderPace({ cap: 1000, floor: 1000, resumeAt: at(6) }, { now, env: CLOUD });
+	assert.deepEqual(getGmailDays(restart, 5000).days, [1000, 2000, 2000], "after the wait, from where it starts again");
+	assert.deepEqual(getGmailDays(restart, 800).days, [800], "after the wait, even when they fit today");
+	assert.equal(getPace({ sender: { domain: "news.example.org" }, now, env: CLOUD }).sender.domain, "news.example.org");
+	assert.equal(getPace({ env: { MAILCHEAP_CLOUD: "" } }), null, "a self-hosted server sends at full speed");
+	assert.deepEqual([formatPaceTime(0.4), formatPaceTime(0.01), formatPaceTime(27), formatPaceTime(81)], ["24 minutes", "1 minute", "27 hours", "about 3 days"]);
+});
+
+describe("a domain's Gmail pace", () => {
 	let app;
 	let m;
 
-	// isNew: before its first campaign. Otherwise past its warm-up, as signIn leaves it. isNewDomain: a newsletter whose
-	// domain never sent; otherwise its domain is past its own warm-up, so only the account's paces the send.
-	async function setup(email, contacts, { isMailed = false, isNew = false, isNewDomain = false, emails = 100_000 } = {}) {
+	// contacts: { gmail, others }, all mailed before unless isNew, so no first-send steps hold them back.
+	async function setup(email, { gmail = 0, others = 0, isNew = false } = {}) {
 		const user = await signIn(email);
-		await activate(user, { limitOverrides: { emailsPerMonth: emails, subscribers: 100_000 } });
-		if (isNew) await m.Account.updateOne({ _id: user.accountId }, { $unset: { spreadUntil: 1 } });
+		await activate(user, { limitOverrides: { emailsPerMonth: 100_000, subscribers: 100_000 } });
 		const slug = email.split("@")[0];
 		const url = await as(user, () => catchRedirect(m.newsletters.saveNewsletter(null, form({ name: slug, slug, postalAddress: "1 Main St" }))));
 		user.newsletterId = url.split("/").at(-1);
-		if (!isNewDomain) await endSenderWarmup(user);
+		await addAuthor(user);
+		const contact = (address) => ({
+			accountId: user.accountId,
+			newsletterId: user.newsletterId,
+			email: address,
+			status: "active",
+			...(!isNew && { lastSentAt: new Date(Date.now() - 3 * DAY_MS), lastIssueAt: new Date(Date.now() - 3 * DAY_MS) }),
+		});
+		await m.Contact.insertMany([
+			...Array.from({ length: gmail }, (_, index) => contact(`mailcheap-test-${slug}-${index}@gmail.com`)),
+			...Array.from({ length: others }, (_, index) => contact(`reader${index}@${slug}.example.org`)),
+		]);
+		return user;
+	}
+
+	// Gmail contacts mailed before who opened.
+	async function addReaders(user, count) {
+		const mailed = new Date(Date.now() - 3 * DAY_MS);
 		await m.Contact.insertMany(
-			Array.from({ length: contacts }, (_, index) => ({
+			Array.from({ length: count }, (_, index) => ({
 				accountId: user.accountId,
 				newsletterId: user.newsletterId,
-				email: `reader${index}@${slug}.example.org`,
+				email: `mailcheap-test-reader-${index}@gmail.com`,
 				status: "active",
-				...(isMailed && { lastSentAt: new Date(Date.now() - 3 * 86_400_000) }),
+				lastSentAt: mailed,
+				lastIssueAt: mailed,
+				lastOpenAt: mailed,
 			}))
 		);
-		return user;
 	}
 
 	async function draft(user) {
@@ -214,29 +150,52 @@ describe("sends earn their pace", () => {
 		return campaignId;
 	}
 
-	const sortJobs = (jobs) => ({
-		batches: jobs.filter(({ url }) => url.endsWith("/api/jobs/send-batch")),
-		checks: jobs.filter(({ url }) => url.endsWith("/api/jobs/check-first-send")),
-	});
-
-	// What one send published, in order.
-	async function send(user, campaignId, options = {}) {
+	async function send(user, campaignId) {
 		const from = published.length;
-		assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(campaignId, options)), { ok: true });
-		return sortJobs(published.slice(from));
+		assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(campaignId, {})), { ok: true });
+		return published.slice(from).filter(({ url }) => url.endsWith("/api/jobs/send-batch"));
 	}
 
-	async function runBatches(batches) {
-		for (const batch of batches) await m.sendBatchRoute.POST(jsonRequest(batch.url, { method: "POST", body: batch.body }));
+	async function run(jobs) {
+		const results = [];
+		for (const job of jobs) {
+			const route = job.url.endsWith("check-first-send") ? m.checkRoute : m.sendBatchRoute;
+			results.push(await (await route.POST(jsonRequest(job.url, { method: "POST", body: job.body }))).json());
+		}
+		return results;
 	}
 
-	// Each batch's start, in hours from the send.
-	function startHours(batches, start) {
-		return batches.map(({ notBefore }) => (notBefore === undefined ? 0 : Math.round(((notBefore * 1000 - start) / HOUR_MS) * 100) / 100));
-	}
-
+	const isGmail = async (batch) =>
+		(await m.Message.find({ accountId: batch.body.accountId, _id: { $in: batch.body.messageIds } }).select({ provider: 1 }).lean()).every(
+			({ provider }) => provider === "gmail"
+		);
+	const startOf = (batch, start) => (batch.notBefore === undefined ? start : batch.notBefore * 1000);
 	const campaignOf = (user, campaignId) => m.Campaign.findOne({ accountId: user.accountId, _id: campaignId }).lean();
-	const isAtOnce = (batches) => batches.every(({ notBefore }) => notBefore === undefined);
+	const newsletterOf = (user) => m.Newsletter.findOne({ accountId: user.accountId, _id: user.newsletterId }).lean();
+	const identityOf = async (user) => (await m.sender.loadSender({ _id: user.accountId }, await newsletterOf(user))).identity;
+
+	// Gmail emails of the newsletter that went out at each time, with what Gmail answered.
+	async function addHistory(user, rows) {
+		const { Types } = (await import("mongoose")).default;
+		const docs = rows.flatMap(({ sentAt, count, refused = 0, complained = 0, bounced = 0 }) => {
+			const campaignId = new Types.ObjectId();
+			return Array.from({ length: count }, (_, index) => ({
+				accountId: user.accountId,
+				newsletterId: user.newsletterId,
+				campaignId,
+				contactId: new Types.ObjectId(),
+				kind: "campaign",
+				email: `history-${sentAt.getTime()}-${index}@gmail.com`,
+				provider: "gmail",
+				status: "sent",
+				sentAt,
+				...(index < refused && { refusedAt: sentAt }),
+				...(index >= refused && index < refused + complained && { complainedAt: sentAt }),
+				...(index >= count - bounced && { bouncedAt: sentAt }),
+			}));
+		});
+		await m.Message.insertMany(docs);
+	}
 
 	before(async () => {
 		app = await startTestApp({ QSTASH_CURRENT_SIGNING_KEY: "sig-current", QSTASH_NEXT_SIGNING_KEY: "sig-next", SEND_RATE_PER_SECOND: "1000" });
@@ -245,226 +204,280 @@ describe("sends earn their pace", () => {
 			campaigns: await import("../app/(app)/campaigns/actions.js"),
 			sendBatchRoute: await import("../app/api/jobs/send-batch/route.js"),
 			checkRoute: await import("../app/api/jobs/check-first-send/route.js"),
-			accounts: await import("../lib/accounts.js"),
-			Account: (await import("../models/Account.js")).default,
+			warmup: await import("../lib/sender-warmup.js"),
+			sender: await import("../lib/sender.js"),
 			Campaign: (await import("../models/Campaign.js")).default,
 			Contact: (await import("../models/Contact.js")).default,
 			Message: (await import("../models/Message.js")).default,
 			Newsletter: (await import("../models/Newsletter.js")).default,
 			SenderDomain: (await import("../models/SenderDomain.js")).default,
-			sender: await import("../lib/sender.js"),
 		};
 	});
 
 	after(() => app?.stop());
 
-	const newsletterOf = (user) => m.Newsletter.findOne({ accountId: user.accountId, _id: user.newsletterId }).lean();
-	const domainOf = (user, domain) => m.SenderDomain.findOne({ accountId: user.accountId, domain }).lean();
+	test("its history counts: twice its best Gmail day of the last 45, a bad day for refusals or complaints, never bounces", async () => {
+		const user = await setup("history-domain@example.com");
+		const account = { _id: user.accountId };
+		const domain = await identityOf(user);
+		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { sendingDomain: domain } });
+		const day = (days, hours = 9) => new Date(getDayStart(now).getTime() + days * DAY_MS + hours * HOUR_MS);
+		await addHistory(user, [
+			{ sentAt: day(-60), count: 3000 },
+			{ sentAt: day(-5), count: 1200 },
+			{ sentAt: day(-3), count: 400, bounced: 40 },
+		]);
+		const warm = await m.warmup.getSenderWarmup(account, domain, now);
+		assert.deepEqual([warm.cap, warm.best], [2400, 1200], "its 1,200 day; the one 60 days ago is too old, and bounces are a list's");
 
-	test("a newsletter's domain that never sent paces its first send itself: 1,000 emails the first day, twice as many each day after", async () => {
-		const user = await setup("new-domain@example.com", 5000, { isMailed: true, isNewDomain: true });
-		const campaignId = await draft(user);
-		const start = Date.now();
-		const { batches, checks } = await send(user, campaignId);
-		assert.equal(checks.length, 0, "everyone was mailed before");
-		const sending = await campaignOf(user, campaignId);
-		assert.equal(sending.spreadHours, 59, "slower than the account's 23 hours");
-		assert.ok(Math.abs(sending.sendingUntil.getTime() - (start + 59 * HOUR_MS)) < 120_000);
-		const hours = startHours(batches, start);
-		assert.equal(batches.length, 100);
-		assert.ok(Math.abs(hours[24] - 24) < 0.02, "the 1,201st email waits for the second day");
-		assert.ok(Math.abs(hours[64] - 48) < 0.02, "and the 3,201st for the third");
-		assert.ok(Math.abs(hours.at(-1) - 59) < 0.02);
-		const { sendingDomain } = await newsletterOf(user);
-		assert.ok(sendingDomain);
-		assert.ok(Math.abs((await domainOf(user, sendingDomain)).startedAt.getTime() - start) < 60_000, "its week starts with this send");
-
-		const next = await send(user, await draft(user));
-		assert.ok(next.batches[0].notBefore * 1000 > start + 58 * HOUR_MS, "a second send waits for the first one's emails");
-	});
-
-	test("a newsletter that moves to another domain starts the new one's first week; one that stays keeps its own", async () => {
-		const longAgo = new Date(Date.now() - 30 * 24 * HOUR_MS);
-		const moved = await setup("moved-domain@example.com", 1200, { isMailed: true, isNewDomain: true });
-		await m.Newsletter.updateOne({ accountId: moved.accountId, _id: moved.newsletterId }, { $set: { sendingDomain: "old-domain.example.org" } });
-		await m.SenderDomain.create({ accountId: moved.accountId, domain: "old-domain.example.org", startedAt: longAgo, firstDay: 1000 });
-		const campaignId = await draft(moved);
-		await send(moved, campaignId);
-		assert.equal((await campaignOf(moved, campaignId)).spreadHours, 23, "1,200 from a new address, over the account's 15 hours");
-		const { sendingDomain } = await newsletterOf(moved);
-		assert.notEqual(sendingDomain, "old-domain.example.org");
-		assert.ok((await domainOf(moved, sendingDomain)).startedAt > longAgo);
-
-		const stayed = await setup("kept-domain@example.com", 1200, { isMailed: true, isNewDomain: true });
-		const { identity } = await m.sender.loadSender({ _id: stayed.accountId }, await newsletterOf(stayed));
-		await m.SenderDomain.create({ accountId: stayed.accountId, domain: identity, startedAt: longAgo, firstDay: 1000 });
-		const kept = await draft(stayed);
-		await send(stayed, kept);
-		assert.equal((await campaignOf(stayed, kept)).spreadHours, 15, "the account's pace alone");
-		assert.equal((await domainOf(stayed, identity)).startedAt.getTime(), longAgo.getTime());
-	});
-
-	test("a domain started over ahead of its next send starts then, from its own first day, whatever it sent before", async () => {
-		const user = await setup("restarted-domain@example.com", 5000, { isMailed: true, isNewDomain: true });
-		const { identity } = await m.sender.loadSender({ _id: user.accountId }, await newsletterOf(user));
-		await m.Message.create({
-			accountId: user.accountId,
-			newsletterId: user.newsletterId,
-			kind: "campaign",
-			email: "earlier-reader@example.org",
-			status: "delivered",
-			sentAt: new Date(Date.now() - 30 * 24 * HOUR_MS),
-		});
-		await m.SenderDomain.create({ accountId: user.accountId, domain: identity, firstDay: 3000 });
-		const campaignId = await draft(user);
-		const start = Date.now();
-		await send(user, campaignId);
-		assert.equal(
-			(await campaignOf(user, campaignId)).spreadHours,
-			31,
-			"its first campaign email a month ago would leave it at full speed: 3,000 the first day, the rest of 6,000 the second"
-		);
-		const domain = await domainOf(user, identity);
-		assert.ok(Math.abs(domain.startedAt.getTime() - start) < 60_000, "from this send");
-		assert.equal(domain.firstDay, 3000);
-	});
-
-	test("a small send goes out at once on day 1, and starts the 30-day warm-up", async () => {
-		const user = await setup("small-first@example.com", 2, { isNew: true });
-		const start = Date.now();
-		const campaignId = await draft(user);
-		const { batches, checks } = await send(user, campaignId);
-		assert.deepEqual(startHours(batches, start), [0]);
-		assert.equal(checks.length, 0);
-		const sending = await campaignOf(user, campaignId);
-		assert.deepEqual([sending.spreadHours, sending.sendingUntil], [undefined, undefined]);
-		const { spreadUntil } = await m.Account.findById(user.accountId).lean();
-		assert.ok(Math.abs(spreadUntil.getTime() - getSpreadEnd(new Date(start)).getTime()) < 60_000);
-	});
-
-	test("tiny sends don't finish the warm-up: 10,000 contacts after five 1-recipient sends go out over 27 hours, behind a checked slice", async () => {
-		const user = await setup("tiny-sends@example.com", 10_000, { isNew: true });
-		for (let index = 0; index < 5; index++) {
-			const { batches } = await send(user, await draft(user), { audienceLimit: 1 });
-			assert.ok(isAtOnce(batches), "each goes at once");
-			await runBatches(batches);
-		}
-
-		const campaignId = await draft(user);
-		const start = Date.now();
-		const { batches, checks } = await send(user, campaignId);
-		const sending = await campaignOf(user, campaignId);
-		assert.equal(sending.spreadHours, 27, "like a first send of 10,000");
-		assert.deepEqual({ slice: sending.firstSend.slice, held: sending.firstSend.held }, { slice: 500, held: 9499 });
-		// The slice and the one contact mailed before go first, over their share of the 27 hours.
-		const sliceHours = (27 * 501) / 10_000;
-		assert.equal(batches.length, 11);
-		assert.ok(Math.abs(startHours(batches, start).at(-1) - sliceHours) < 0.02);
-		assert.equal(checks.length, 1);
-		assert.ok(Math.abs(checks[0].notBefore * 1000 - (start + (sliceHours + 3) * HOUR_MS)) < 120_000, "3 hours after the slice");
-		assert.ok(Math.abs(sending.sendingUntil.getTime() - (start + 30 * HOUR_MS)) < 120_000, "27 hours and the check");
-
-		await runBatches(batches);
-		const from = published.length;
-		const checkedAt = Date.now();
-		const check = await (await m.checkRoute.POST(jsonRequest(checks[0].url, { method: "POST", body: checks[0].body }))).json();
-		assert.equal(check.released, 9499);
-		const rest = sortJobs(published.slice(from)).batches;
-		assert.equal(rest.length, 190);
-		assert.ok(Math.abs(startHours(rest, checkedAt).at(-1) - (27 - sliceHours)) < 0.02, "the rest over the rest of the 27 hours");
-	});
-
-	test("after day 30, a jump far over proven volume is paced behind the same first-slice check; up to 5 times goes at full speed", async () => {
-		const user = await setup("past-warmup@example.com", 2000);
-		await proveVolume(user, 200);
-		const campaignId = await draft(user);
-		const start = Date.now();
-		const { checks } = await send(user, campaignId);
-		const sending = await campaignOf(user, campaignId);
-		assert.equal(sending.spreadHours, 8, "10 times its proven volume");
-		assert.deepEqual({ slice: sending.firstSend.slice, held: sending.firstSend.held }, { slice: 200, held: 1800 });
-		assert.ok(Math.abs(checks[0].notBefore * 1000 - (start + (0.8 + 3) * HOUR_MS)) < 120_000);
-		assert.ok(Math.abs(sending.sendingUntil.getTime() - (start + 11 * HOUR_MS)) < 120_000);
-
-		const steady = await setup("steady-sender@example.com", 2000, { isMailed: true });
-		await proveVolume(steady, 500);
-		const { batches, checks: none } = await send(steady, await draft(steady));
-		assert.ok(isAtOnce(batches), "4 times its proven volume");
-		assert.equal(none.length, 0);
-	});
-
-	test("a campaign over the pause level, or less than a day old, proves nothing", async () => {
-		const user = await setup("unproven@example.com", 1000, { isMailed: true });
-		await proveVolume(user, 1000, { bounced: 25 });
-		await proveVolume(user, 1000, { hoursAgo: 2 });
-		const campaignId = await draft(user);
-		await send(user, campaignId);
-		assert.equal((await campaignOf(user, campaignId)).spreadHours, 14, "paced as if nothing was sent: 5 times 200 emails");
-	});
-
-	test("a send in steps keeps one pace: the next 200 right after 200 go out like one send of 400", async () => {
-		const user = await setup("in-steps@example.com", 600, { isMailed: true });
-		const campaignId = await draft(user);
-		const first = await send(user, campaignId, { audienceLimit: 200 });
-		assert.ok(isAtOnce(first.batches));
-		await runBatches(first.batches);
-
-		const from = published.length;
-		const start = Date.now();
-		assert.deepEqual(await as(user, () => m.campaigns.sendCampaignToMore(campaignId, { additional: 200 })), { ok: true });
-		const { batches } = sortJobs(published.slice(from));
-		assert.equal((await campaignOf(user, campaignId)).spreadHours, 8);
-		assert.deepEqual(startHours(batches, start), [0, 2.67, 5.33, 8]);
-	});
-
-	test("pausing doesn't speed a send up, and its pause and block levels stop it as before", async () => {
-		const user = await setup("paced-rates@example.com", 1000, { isMailed: true });
-		const campaignId = await draft(user);
-		const { batches } = await send(user, campaignId);
-		assert.equal((await campaignOf(user, campaignId)).spreadHours, 14);
-		await runBatches(batches.slice(0, 2));
-		await m.Campaign.updateOne({ accountId: user.accountId, _id: campaignId }, { $set: { "stats.bounced": 5 } });
-		const emailsBefore = platformEmails.length;
-		await runBatches(batches.slice(2, 3));
-		const paused = await campaignOf(user, campaignId);
-		assert.deepEqual([paused.status, paused.pauseCode], ["paused", "high_rates"], "5% bounces");
+		await addHistory(user, [{ sentAt: day(-2), count: 1000, refused: 30 }]);
 		assert.deepEqual(
-			platformEmails.slice(emailsBefore).map(({ subject }) => subject),
-			["[MailCheap] Campaign paused"]
+			[(await m.warmup.getSenderWarmup(account, domain, now)).cap, (await m.warmup.getSenderWarmup(account, domain, now)).floor],
+			[500, 500],
+			"refusals over the pause level: the next day starts again from half of it, at least 200"
+		);
+		await addHistory(user, [{ sentAt: day(-1), count: 450 }]);
+		assert.equal((await m.warmup.getSenderWarmup(account, domain, now)).cap, 900, "then grows from there");
+
+		await addHistory(user, [{ sentAt: day(0, 11), count: 300 }, { sentAt: day(0, 12), count: 20 }]);
+		const today = await m.warmup.getSenderWarmup(account, domain, new Date(day(0, 12).getTime() + 10 * MINUTE_MS));
+		assert.deepEqual([today.sentToday, today.sentThisHour, today.resumeAt], [320, 20, null]);
+	});
+
+	test("an admin starts a domain higher, with a note, or starts it over", async () => {
+		const user = await setup("admin-start@example.com");
+		const account = { _id: user.accountId };
+		const domain = await identityOf(user);
+		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { sendingDomain: domain } });
+		const start = { accountId: user.accountId, domain, by: "admin@example.com", now };
+		assert.deepEqual(await m.warmup.setDomainStart({ ...start, startAt: 40_000, note: "Moving" }), { error: "Domain not found" });
+		await m.warmup.startSenderWarmup(account, await newsletterOf(user), domain, now);
+		for (const startAt of [0, 1.5, "lots", 2_000_000]) {
+			assert.match((await m.warmup.setDomainStart({ ...start, startAt, note: "Moving" })).error, /^Start between 1 and 1,000,000/);
+		}
+		assert.deepEqual(await m.warmup.setDomainStart({ ...start, startAt: 40_000, note: " " }), { error: "Say why, for the next admin" });
+		assert.deepEqual(await m.warmup.setDomainStart({ ...start, startAt: 40_000, note: "Sends 40,000 a day from another platform" }), { ok: true });
+		assert.equal((await m.warmup.getSenderWarmup(account, domain, now)).cap, 40_000);
+		const [listed] = await m.warmup.listSenderDomains(user.accountId, now);
+		assert.deepEqual(
+			[listed.domain, listed.cap, listed.startAt, listed.startNote],
+			[domain, 40_000, 40_000, "Sends 40,000 a day from another platform"]
 		);
 
-		const from = published.length;
-		const resumedAt = Date.now();
-		assert.deepEqual(await as(user, () => m.campaigns.resumeCampaign(campaignId)), { ok: true });
-		const resumed = sortJobs(published.slice(from)).batches;
-		assert.equal((await campaignOf(user, campaignId)).spreadHours, 14, "a resume keeps its pace");
-		assert.ok(Math.abs(startHours(resumed, resumedAt).at(-1) - 14) < 0.02);
-
-		await m.Campaign.updateOne({ accountId: user.accountId, _id: campaignId }, { $set: { "stats.bounced": 11 } });
-		await runBatches(resumed.slice(0, 1));
-		assert.equal((await m.Account.findById(user.accountId).lean()).status, "paused", "11% bounces block the account");
-		assert.equal((await campaignOf(user, campaignId)).pauseCode, "account_blocked");
+		await addHistory(user, [{ sentAt: new Date(now.getTime() - 2 * DAY_MS), count: 1500 }]);
+		assert.equal((await m.warmup.getSenderWarmup(account, domain, now)).cap, 40_000, "its start holds while its days are under it");
+		const later = new Date(now.getTime() + HOUR_MS);
+		assert.deepEqual(await m.warmup.startDomainOver({ accountId: user.accountId, domain, by: "admin@example.com", now: later }), { ok: true });
+		const over = await m.warmup.getSenderWarmup(account, domain, new Date(later.getTime() + DAY_MS));
+		assert.deepEqual([over.cap, over.best], [2000, 0], "its days before are forgotten, and so is its start");
+		const kept = await m.SenderDomain.findOne({ accountId: user.accountId, domain }).lean();
+		assert.deepEqual([kept.startAt, kept.startNote, kept.startBy], [undefined, undefined, "admin@example.com"]);
 	});
 
-	test("plan limits come first, and pacing never refuses a send", async () => {
-		const user = await setup("paced-plan@example.com", 1000, { isMailed: true, emails: 600 });
+	test("a day the check pauses waits for the next UTC day, which starts again from half of what it sent", async () => {
+		const user = await setup("check-restart@example.com");
+		const account = { _id: user.accountId };
+		const domain = await identityOf(user);
+		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { sendingDomain: domain } });
+		await addHistory(user, [{ sentAt: at(-3), count: 1400 }]);
+		const tomorrow = new Date(getDayStart(now).getTime() + DAY_MS);
+		assert.equal((await m.warmup.restartDomainTomorrow(account, domain, { why: "check", now })).getTime(), tomorrow.getTime());
+		const waiting = await m.warmup.getSenderWarmup(account, domain, now);
+		assert.deepEqual([waiting.cap, waiting.sentToday, waiting.resumeAt?.getTime()], [700, 0, tomorrow.getTime()]);
+		const pace = getSenderPace({ ...waiting, domain }, { now, env: CLOUD });
+		assert.equal(getSenderMs(pace, 0), 12 * HOUR_MS);
+		const next = await m.warmup.getSenderWarmup(account, domain, new Date(tomorrow.getTime() + DAY_MS + HOUR_MS));
+		assert.equal(next.cap, 700, "a day with nothing sent since leaves it there");
+	});
+
+	test("its first send: other inboxes at once, Gmail readers at the pace, its first day's 2,000 at most", async () => {
+		const user = await setup("new-shared@example.com", { gmail: 2500, others: 500 });
 		const campaignId = await draft(user);
-		assert.equal((await as(user, () => m.campaigns.sendCampaign(campaignId, {}))).code, "plan_limit_emails");
-		await send(user, campaignId, { audienceLimit: 600 });
-		assert.equal((await campaignOf(user, campaignId)).spreadHours, 11, "600 emails with nothing proven go out, over 11 hours");
+		const start = Date.now();
+		const batches = await send(user, campaignId);
+		assert.equal(batches.length, 60);
+		const gmail = [];
+		for (const batch of batches) {
+			if (await isGmail(batch)) gmail.push(batch);
+			else assert.equal(batch.notBefore, undefined, "other inboxes at once");
+		}
+		assert.equal(gmail.length, 50);
+		const expected = getGmailBatchStarts(50, getSenderPace({}, { now: new Date(start), env: CLOUD }));
+		gmail.forEach((batch, index) => assert.ok(Math.abs(startOf(batch, start) - (expected[index] ?? start / 1000) * 1000) < MINUTE_MS));
+		const tomorrow = getDayStart(start).getTime() + DAY_MS;
+		assert.ok(gmail.filter((batch) => startOf(batch, start) < tomorrow).length <= 40, "2,000 at most on its first day");
+		const byHour = Map.groupBy(gmail, (batch) => Math.floor(startOf(batch, start) / HOUR_MS));
+		assert.ok([...byHour.values()].every((group) => group.length <= 20), "1,000 at most an hour");
+		const waiting = await m.Message.countDocuments({ accountId: user.accountId, campaignId, sendAfter: { $gt: new Date() } });
+		assert.equal(waiting, gmail.filter(({ notBefore }) => notBefore !== undefined).length * 50, "Gmail readers set for later say so");
+		const campaign = await campaignOf(user, campaignId);
+		const endsAt = start + getSenderMs(getSenderPace({}, { now: new Date(start), env: CLOUD }), 2499);
+		assert.ok(Math.abs(campaign.sendingUntil.getTime() - endsAt) < MINUTE_MS);
+		const identity = await identityOf(user);
+		const domain = await m.SenderDomain.findOne({ accountId: user.accountId, domain: identity }).lean();
+		assert.ok(Math.abs(domain.startedAt.getTime() - start) < MINUTE_MS, "kept from its first send");
+
+		const second = await setup("new-shared-second@example.com", { gmail: 10 });
+		const other = await send(second, await draft(second));
+		assert.ok(other.every(({ notBefore }) => notBefore === undefined), "another account's domain has its own pace");
+
+		const sameDay = await send(user, await draft(user));
+		const sameDayGmail = [];
+		for (const batch of sameDay) if (await isGmail(batch)) sameDayGmail.push(batch);
+		assert.equal(sameDayGmail.length, 50);
+		assert.ok(
+			sameDayGmail.every((batch) => startOf(batch, start) >= startOf(gmail.at(-1), start)),
+			"a second send: its Gmail readers after the first send's"
+		);
 	});
 
-	test("an admin ending the warm-up leaves the 5 times rule, and starting it again begins at 2 times", async () => {
-		const user = await setup("trusted@example.com", 450, { isMailed: true });
-		await proveVolume(user, 100);
-		assert.equal(await m.accounts.setSendSpread(user.accountId, false), true);
-		assert.equal((await m.Account.findById(user.accountId).lean()).spreadUntil <= new Date(), true);
-		assert.ok(isAtOnce((await send(user, await draft(user))).batches), "450 emails are under 5 times 100");
+	test("resuming publishes Gmail readers again at the pace, and an older batch of theirs leaves them for their time", async () => {
+		const user = await setup("paused-shared@example.com", { gmail: 2500 });
+		const campaignId = await draft(user);
+		const batches = await send(user, campaignId);
+		const last = batches.at(-1);
+		assert.ok(last.notBefore * 1000 > Date.now() + HOUR_MS, "past its first day's 2,000");
+		assert.deepEqual(await as(user, () => m.campaigns.pauseCampaign(campaignId)), { ok: true });
+		const from = published.length;
+		const start = Date.now();
+		assert.deepEqual(await as(user, () => m.campaigns.resumeCampaign(campaignId)), { ok: true });
+		const resumed = published.slice(from).filter(({ url }) => url.endsWith("/api/jobs/send-batch"));
+		assert.equal(resumed.length, 50);
+		const expected = getGmailBatchStarts(50, getSenderPace({}, { now: new Date(start), env: CLOUD }));
+		resumed.forEach((batch, index) => assert.ok(Math.abs(startOf(batch, start) - (expected[index] ?? start / 1000) * 1000) < MINUTE_MS));
 
-		assert.equal(await m.accounts.setSendSpread(user.accountId, true), true);
-		const { spreadUntil } = await m.Account.findById(user.accountId).lean();
-		assert.ok(spreadUntil.getTime() > Date.now() + 29 * 24 * HOUR_MS, "for another 30 days");
-		const again = await send(user, await draft(user));
-		assert.ok(again.batches.slice(1).every(({ notBefore }) => notBefore > Date.now() / 1000), "over 2 times 100, with the first send still going out");
+		const [early] = await run([{ ...last, notBefore: undefined }]);
+		assert.equal(early.sent, 0, "a batch delivered early leaves them for their time");
+		assert.equal(await m.Message.countDocuments({ accountId: user.accountId, campaignId, status: "sent" }), 0);
+	});
+
+	test("a paused send's Gmail readers hold no one back, and go after what's in flight when it goes on", async () => {
+		const user = await setup("paused-in-flight@example.com", { gmail: 2500 });
+		const account = { _id: user.accountId };
+		const paused = await draft(user);
+		await send(user, paused);
+		assert.deepEqual(await as(user, () => m.campaigns.pauseCampaign(paused)), { ok: true });
+		const domain = await identityOf(user);
+		const inFlight = async () => (await m.warmup.getSenderVolumes(account, await newsletterOf(user), domain)).inFlight;
+		assert.equal(await inFlight(), 0, "none of the paused send's 2,500");
+
+		const start = Date.now();
+		const next = [];
+		for (const batch of await send(user, await draft(user))) if (await isGmail(batch)) next.push(batch);
+		assert.equal(next.length, 50);
+		const expected = getGmailBatchStarts(50, getSenderPace({}, { now: new Date(start), env: CLOUD }));
+		next.forEach((batch, index) =>
+			assert.ok(Math.abs(startOf(batch, start) - (expected[index] ?? start / 1000) * 1000) < MINUTE_MS, "as if nothing waited before it")
+		);
+		assert.equal(await inFlight(), 2500, "the next send's, going out");
+
+		const from = published.length;
+		assert.deepEqual(await as(user, () => m.campaigns.resumeCampaign(paused)), { ok: true });
+		const resumed = published.slice(from).filter(({ url }) => url.endsWith("/api/jobs/send-batch"));
+		assert.equal(resumed.length, 50);
+		assert.ok(
+			resumed.every((batch) => startOf(batch, start) >= startOf(next.at(-1), start)),
+			"when it goes on, its Gmail readers after the next send's"
+		);
+	});
+
+	test("two sends from one domain share its Gmail days readers first: a later send's readers go before an earlier one's others", async () => {
+		const user = await setup("readers-first@example.com", { gmail: 2500 });
+		const earlier = await draft(user);
+		const first = await send(user, earlier);
+		await addReaders(user, 1000);
+		const later = await draft(user);
+		const start = Date.now();
+		const second = await send(user, later);
+		const expected = getGmailBatchStarts(120, getSenderPace({}, { now: new Date(start), env: CLOUD }));
+		assert.equal(second.length, 120, "its 3,500 Gmail readers, and the earlier send's 2,500 at their new times");
+		second.forEach((batch, index) => assert.ok(Math.abs(startOf(batch, start) - (expected[index] ?? start / 1000) * 1000) < MINUTE_MS));
+		const kinds = await Promise.all(
+			second.map(async (batch) => {
+				const messages = await m.Message.find({ accountId: user.accountId, _id: { $in: batch.body.messageIds } }).select({ campaignId: 1, email: 1 }).lean();
+				const isLater = messages.every(({ campaignId }) => String(campaignId) === later);
+				const isEarlier = messages.every(({ campaignId }) => String(campaignId) === earlier);
+				const isReader = messages.every(({ email }) => email.includes("-reader-"));
+				return isLater && isReader ? "readers" : isEarlier ? "earlier" : isLater && !messages.some(({ email }) => email.includes("-reader-")) ? "others" : "mixed";
+			})
+		);
+		assert.deepEqual(
+			[kinds.slice(0, 20), kinds.slice(20, 70), kinds.slice(70)].map((part) => [...new Set(part)]),
+			[["readers"], ["earlier"], ["others"]],
+			"its readers, then the earlier send's emails, then its others"
+		);
+
+		const [early] = await run([first[0]]);
+		assert.equal(early.sent, 0, "a batch the earlier send published leaves its emails for their new time");
+		const [readers] = await run([second[0]]);
+		assert.equal(readers.sent, 50);
+		const pushed = await campaignOf(user, earlier);
+		assert.ok(pushed.sendingUntil.getTime() >= expected[69] * 1000 - MINUTE_MS, "the earlier send ends later");
+	});
+
+	test("a line QStash refuses leaves the other send's emails their time and their batches", async () => {
+		const user = await setup("line-refused@example.com", { gmail: 2500 });
+		const earlier = await draft(user);
+		const first = await send(user, earlier);
+		await addReaders(user, 1000);
+		const later = await draft(user);
+		const timesOf = async () =>
+			(await m.Message.find({ accountId: user.accountId, campaignId: earlier }).sort({ _id: 1 }).select({ sendAfter: 1 }).lean()).map(({ sendAfter }) => sendAfter?.getTime() ?? null);
+		const before = await timesOf();
+		const { Client } = await import("./stubs/qstash.mjs");
+		const { batchJSON } = Client.prototype;
+		Client.prototype.batchJSON = async () => {
+			throw new Error("QStash is down");
+		};
+		try {
+			const result = await as(user, () => m.campaigns.sendCampaign(later, {}));
+			assert.match(result.error, /Could not queue the campaign/);
+		} finally {
+			Client.prototype.batchJSON = batchJSON;
+		}
+		assert.deepEqual(await timesOf(), before);
+		const [kept] = await run([first[0]]);
+		assert.equal(kept.sent, 50);
+	});
+
+	test("new contacts a send still holds take no place in its domain's line", async () => {
+		const user = await setup("held-not-in-line@example.com", { gmail: 5000, isNew: true });
+		const identity = await identityOf(user);
+		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { sendingDomain: identity } });
+		await send(user, await draft(user));
+		const { inFlight } = await m.warmup.getSenderVolumes({ _id: user.accountId }, await newsletterOf(user), identity);
+		assert.equal(inFlight, 1000, "its first step's, not the 4,000 it holds");
+	});
+
+	test("a step is judged once its emails are out, its Gmail readers the pace sends later included", async () => {
+		const user = await setup("steps-and-gmail@example.com", { gmail: 5000, isNew: true });
+		const identity = await identityOf(user);
+		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { sendingDomain: identity } });
+		const campaignId = await draft(user);
+		const from = published.length;
+		await send(user, campaignId);
+		const firstStep = published.slice(from);
+		const firstBatches = firstStep.filter(({ url }) => url.endsWith("send-batch"));
+		assert.equal(firstBatches.length, 20, "the first 1,000");
+		const due = firstBatches.filter(({ notBefore }) => notBefore === undefined);
+		assert.ok(due.length >= 1 && due.length < 20);
+		await run(due);
+		const sentNow = due.length * 50;
+		assert.equal(await m.Message.countDocuments({ accountId: user.accountId, campaignId, status: "sent" }), sentNow);
+		await m.Message.updateMany({ accountId: user.accountId, campaignId, status: "sent" }, { $set: { status: "delivered", deliveredAt: new Date() } });
+
+		const beforeWait = published.length;
+		const [waiting] = await run(firstStep.filter(({ url }) => url.endsWith("check-first-send")));
+		assert.deepEqual([waiting.waiting, waiting.due, waiting.sent], [true, 1000 - sentNow, sentNow], "not judged on its first few");
+		const lastStart = Math.max(...firstBatches.map(({ notBefore }) => notBefore ?? 0)) * 1000;
+		const [recheck] = published.slice(beforeWait).filter(({ url }) => url.endsWith("check-first-send"));
+		assert.ok(Math.abs(recheck.notBefore * 1000 - (lastStart + 10 * MINUTE_MS)) < MINUTE_MS, "checked again after its last Gmail readers");
+
+		// Their time comes.
+		await m.Message.updateMany({ accountId: user.accountId, campaignId, status: "queued" }, { $set: { sendAfter: new Date(Date.now() - MINUTE_MS) } });
+		await run(firstBatches.filter(({ notBefore }) => notBefore !== undefined));
+		await m.Message.updateMany({ accountId: user.accountId, campaignId, status: "sent" }, { $set: { status: "delivered", deliveredAt: new Date() } });
+		const [judged] = await run([recheck]);
+		assert.deepEqual([judged.released, judged.step, judged.sent], [1500, 2, 1000]);
 	});
 });

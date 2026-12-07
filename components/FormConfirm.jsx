@@ -1,19 +1,19 @@
 "use client";
 
-import { useActionState, useEffect, useRef } from "react";
+import { startTransition, useActionState, useEffect } from "react";
 import { Link2Off, Loader2, MailCheck } from "lucide-react";
-import { confirmSubscription } from "@/app/confirm/actions";
 import CardNotice from "@/components/CardNotice";
 import { Button } from "@/components/ui/button";
+import { postLinkToken } from "@/lib/link-pages";
 
-// Link scanners open the page without submitting forms, so only a person's browser confirms.
+// Confirms once the page's script runs, so a link scanner that only loads the page doesn't (lib/link-pages.js). No
+// <form>, so nothing posts before the script does.
 export default function FormConfirm({ token, newsletterName, fromName, fromEmail, archiveUrl }) {
-	const [state, action, isPending] = useActionState(confirmSubscription.bind(null, token), null);
-	const formRef = useRef(null);
+	const [state, confirm, isPending] = useActionState(postLinkToken.bind(null, "/api/confirm", token), null);
 
 	useEffect(() => {
-		formRef.current?.requestSubmit();
-	}, []);
+		startTransition(confirm);
+	}, [confirm]);
 
 	if (state?.ok) {
 		return (
@@ -30,7 +30,7 @@ export default function FormConfirm({ token, newsletterName, fromName, fromEmail
 		);
 	}
 
-	if (state?.error) {
+	if (state?.error === "invalid") {
 		return (
 			<CardNotice icon={Link2Off} title="This link doesn't work">
 				It may be older than 30 days. Sign up again and use the newest confirmation email.
@@ -44,12 +44,14 @@ export default function FormConfirm({ token, newsletterName, fromName, fromEmail
 			spin={isPending}
 			title={`Confirm your subscription to ${newsletterName}`}
 		>
-			One click and the next issue lands in your inbox.
-			<form ref={formRef} action={action} className="mt-6">
-				<Button type="submit" size="lg" disabled={isPending} className="w-full">
-					{isPending ? "Confirming…" : "Confirm my subscription"}
-				</Button>
-			</form>
+			{state?.error === "busy"
+				? "Too many clicks from your network. Try again in a few minutes."
+				: state?.error
+					? "That didn't go through. Try again in a minute."
+					: "One click and the next issue lands in your inbox."}
+			<Button size="lg" disabled={isPending} onClick={() => startTransition(confirm)} className="mt-6 w-full">
+				{isPending ? "Confirming…" : "Confirm my subscription"}
+			</Button>
 		</CardNotice>
 	);
 }

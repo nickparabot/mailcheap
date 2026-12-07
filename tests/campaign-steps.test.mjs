@@ -44,10 +44,33 @@ test("every check that can fail says how to fix it, except the server's own send
 	assert.deepEqual(fixes.address, { label: "Add a postal address", href: "/newsletters/sender#postal-address" });
 	assert.equal(fixes.domain.href, "/newsletters/n1?next=%2Fnewsletters%2Fsender", "the campaign's newsletter opens first");
 	assert.equal(fixes.test.action, "test");
-	assert.equal(fixes.plan.href, "/billing");
+	assert.equal(fixes.plan.href, "/billing?plans=open", "the billing page with its plans open");
 	assert.equal(fixes.sending, null);
 	// Warnings have no message, so each one comes with a hint instead.
 	for (const check of checks.filter(({ isWarning }) => isWarning)) assert.ok(fixes[check.id].hint, check.id);
+});
+
+test("a web-only issue with the website off opens the page that turns it on", () => {
+	const { checks } = getPresendChecks({
+		campaign: { subject: "Hi", body: "<p>Hello</p>", publishTo: "web" },
+		newsletter: { archiveEnabled: false },
+		rendered: { html: "", bytes: 1_000 },
+		isSendingEnabled: true,
+	});
+	const website = checks.find(({ id }) => id === "website");
+	assert.equal(website.isOk, false);
+	assert.equal(getCheckFix(website, { newsletterId: "n1" }).href, "/newsletters/n1?next=%2Fnewsletters%2Fwebsite");
+});
+
+test("the checklist asks for an author until the issue has one, as a check that holds the send", () => {
+	const input = { newsletter: {}, rendered: { html: "", bytes: 1_000 }, isSendingEnabled: true };
+	const authorCheck = (campaign) =>
+		getPresendChecks({ ...input, campaign: { subject: "Hi", body: "<p>Hello</p>", ...campaign } }).checks.find(({ id }) => id === "author");
+
+	const missing = authorCheck({});
+	assert.deepEqual(missing, { id: "author", label: "Author", isOk: false, message: "Choose an author for this issue" });
+	assert.deepEqual(getCheckFix(missing, { newsletterId: "n1" }), { label: "Choose an author", field: "author" });
+	assert.equal(authorCheck({ authorId: "a1" }).isOk, true);
 });
 
 test("the checklist is about the email: the plan and the sending switch are the account's", () => {
@@ -70,7 +93,7 @@ test("sending now stops on a failing check, nobody to send to, or the plan's ema
 	assert.deepEqual(messages(getSendProblems({ ...READY, sendEmails: 0 })), ["No contacts to send to"]);
 	const [overPlan] = getSendProblems({ ...READY, emailsLeft: 100 });
 	assert.equal(overPlan.message, "Your plan has 100 emails left this month");
-	assert.equal(overPlan.fix.href, "/billing");
+	assert.equal(overPlan.fix.href, "/billing?plans=open");
 	assert.equal(overPlan.isAccount, true, "above the send step with the account's problems, not only when the button is pressed");
 	assert.deepEqual(getSendProblems({ ...READY, emailsLeft: 240 }), []);
 });

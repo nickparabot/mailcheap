@@ -4,10 +4,11 @@ import CardIssue from "@/components/CardIssue";
 import FormSubscribe from "@/components/FormSubscribe";
 import LinksSocial from "@/components/LinksSocial";
 import ScriptJsonLd from "@/components/ScriptJsonLd";
-import { countReaders, getArchiveNewsletter, listArchiveIssues } from "@/lib/archive-data";
+import { loadArchiveAuthor } from "@/lib/archive-author";
+import { countReaders, getArchiveNewsletter, listArchiveIssues, toSubscribePitch } from "@/lib/archive-data";
 import { getArchiveUrls } from "@/lib/archive-hosts";
 import { getHomeSeo } from "@/lib/archive-seo";
-import { formatNumber } from "@/lib/format";
+import { MIN_READERS_SHOWN, fillReaders, joinSentences } from "@/lib/reader-texts";
 import { cn } from "@/lib/utils";
 
 export const revalidate = 3600;
@@ -18,25 +19,29 @@ export function generateStaticParams() {
 
 export async function generateMetadata({ params }) {
 	const newsletter = await getArchiveNewsletter((await params).slug);
-	return newsletter ? getHomeSeo(newsletter).metadata : {};
+	if (!newsletter) return {};
+	const author = await loadArchiveAuthor(newsletter);
+	return getHomeSeo(newsletter, undefined, author).metadata;
 }
 
 export default async function ArchivePage({ params }) {
 	const newsletter = await getArchiveNewsletter((await params).slug);
 	if (!newsletter) notFound();
 
-	const [issues, readers] = await Promise.all([
+	const [issues, readers, author] = await Promise.all([
 		listArchiveIssues(newsletter),
 		countReaders(newsletter),
+		loadArchiveAuthor(newsletter),
 	]);
 	const urls = getArchiveUrls(newsletter);
+	const pitch = toSubscribePitch(newsletter);
 	const pinned = issues.filter((issue) => issue.archivePinned);
 	const latest = pinned.length > 0 ? null : issues[0];
 	const rest = pinned.length > 0 ? issues.filter((issue) => !issue.archivePinned) : issues.slice(1);
 
 	return (
 		<>
-			<ScriptJsonLd data={getHomeSeo(newsletter).jsonLd} />
+			<ScriptJsonLd data={getHomeSeo(newsletter, undefined, author).jsonLd} />
 			<section className="relative isolate overflow-hidden">
 				<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[34rem] bg-dots" />
 				<div className="mx-auto flex max-w-2xl flex-col items-center px-5 pt-16 pb-14 text-center sm:pt-24 sm:pb-20">
@@ -61,12 +66,12 @@ export default async function ArchivePage({ params }) {
 						style={{ "--stagger": 3 }}
 						className="mt-8 w-full max-w-md scroll-mt-24 animate-enter"
 					>
-						<FormSubscribe newsletterSlug={newsletter.slug} />
+						<FormSubscribe newsletter={pitch} />
 					</div>
 					<div style={{ "--stagger": 4 }} className="mt-4 flex flex-col items-center gap-4 animate-enter">
-						{readers >= 100 && (
+						{readers >= MIN_READERS_SHOWN && (
 							<p className="text-sm text-muted-foreground tabular-nums">
-								Join {formatNumber(readers)} readers. Free, unsubscribe anytime.
+								{joinSentences(fillReaders(pitch.texts.join, readers), pitch.texts.free)}
 							</p>
 						)}
 						<LinksSocial links={newsletter.socialLinks} />

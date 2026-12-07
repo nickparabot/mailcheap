@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { after, before, describe, test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
 	SIGNUP_FORM_RATE_LIMITS,
+	getAgentPrompt,
 	getEmbedCode,
 	getFramePolicy,
 	getSignupFormHeading,
@@ -11,7 +15,7 @@ import {
 	normalizeDomains,
 	toSignupFormSettings,
 } from "../lib/signup-form.js";
-import { renderFormPage } from "../lib/signup-form-page.js";
+import { FRAME_COLOR_SCHEME, renderFormPage } from "../lib/signup-form-page.js";
 import { activate, as, callApi, catchRedirect, form, platformEmails, signIn, startTestApp, withEnv } from "./helpers/app.mjs";
 import { setBotIdVerdict } from "./stubs/botid-server.mjs";
 import { flushAfter } from "./stubs/next-server.mjs";
@@ -38,12 +42,16 @@ test("a site's address is kept as its domain, which covers its subdomains", () =
 test("the form's settings fall back to their defaults and refuse what doesn't fit", () => {
 	assert.deepEqual(toSignupFormSettings(undefined), {
 		enabled: false,
+		name: "Main form",
+		display: "inline",
+		trigger: "delay",
 		layout: "inline",
 		headline: null,
 		subheadline: null,
 		askFirstName: false,
 		buttonText: "Subscribe",
 		placeholder: "you@example.com",
+		tag: null,
 		allowedDomains: [],
 	});
 	const settings = (changes) => toSignupFormSettings({ enabled: true, ...changes });
@@ -56,7 +64,7 @@ test("the form's settings fall back to their defaults and refuse what doesn't fi
 
 test("the code to paste points at the server, escapes the owner's text and hides the bots' field", () => {
 	const settings = toSignupFormSettings({ buttonText: '"><script>alert(1)</script>', placeholder: "Your <email>" });
-	const { script, html } = getEmbedCode({ appUrl: "https://mailcheap.test", newsletterId: NEWSLETTER_ID, settings, theme: {} });
+	const { script, html } = getEmbedCode({ appUrl: "https://mailcheap.test", formId: NEWSLETTER_ID, settings, theme: {} });
 	assert.equal(script, `<script src="https://mailcheap.test/embed.js" data-form="${NEWSLETTER_ID}" async></script>`);
 	assert.ok(html.startsWith(`<form action="https://mailcheap.test/api/embed/${NEWSLETTER_ID}" method="post"`));
 	assert.ok(html.includes('name="website" tabindex="-1"'), "the field only bots fill in");
@@ -64,11 +72,55 @@ test("the code to paste points at the server, escapes the owner's text and hides
 	assert.ok(html.includes('placeholder="Your &lt;email&gt;"'));
 });
 
+test("the plain form keeps the colors of the mode its theme is made for", () => {
+	const html = (theme) => getEmbedCode({ appUrl: "https://mailcheap.test", formId: NEWSLETTER_ID, settings: toSignupFormSettings({}), theme }).html;
+	assert.match(html({ preset: "midnight" }), /#0d1017/);
+	assert.doesNotMatch(html({ preset: "midnight" }), /#eef1f6/);
+});
+
 test("with a list of sites there's no plain form to paste: only the framed one can prove which site it's on", () => {
 	const settings = toSignupFormSettings({ allowedDomains: ["example.com"] });
-	const { script, html } = getEmbedCode({ appUrl: "https://mailcheap.test", newsletterId: NEWSLETTER_ID, settings, theme: {} });
+	const { script, html } = getEmbedCode({ appUrl: "https://mailcheap.test", formId: NEWSLETTER_ID, settings, theme: {} });
 	assert.ok(script.includes(`data-form="${NEWSLETTER_ID}"`));
 	assert.equal(html, null);
+});
+
+test("the prompt for an AI agent says what MailCheap is, gives both codes and the frame, links the docs and what's left to do", () => {
+	const appUrl = "https://mailcheap.test";
+	const newsletter = { name: "Field notes", description: "One idea a week." };
+	function prompt(signupForm, options) {
+		const settings = toSignupFormSettings(signupForm);
+		const code = getEmbedCode({ appUrl, formId: NEWSLETTER_ID, settings, theme: {}, newsletter });
+		return { code, text: getAgentPrompt({ appUrl, formId: NEWSLETTER_ID, newsletter, settings, code, ...options }) };
+	}
+
+	const { code, text } = prompt({ enabled: true });
+	assert.ok(
+		text.startsWith(
+			"Add the signup form of my newsletter, Field notes, to my website. Whoever signs up there joins my list on MailCheap (https://mailcheap.test), the newsletter app I use."
+		)
+	);
+	assert.ok(text.includes("It comes in two versions: pick the one that fits my site."));
+	assert.ok(text.includes(`\`\`\`html\n${code.script}\n\`\`\``) && text.includes(`\`\`\`html\n${code.html}\n\`\`\``), "both codes");
+	assert.ok(text.includes(`<iframe src="${appUrl}/embed/${NEWSLETTER_ID}" title="Newsletter signup"`), "the frame, for a component");
+	assert.ok(text.includes('{ type: "mailcheap:height", height }, checking they come from https://mailcheap.test.'));
+	assert.ok(text.includes('the header Accept: application/json. It answers { "ok": true, "pending": false }'), "the plain form from fetch");
+	assert.ok(text.includes(`- How the form works: ${appUrl}/help/website#form-on-your-site`) && text.includes(`${appUrl}/llms.txt`));
+	assert.equal(
+		text.split("## When you're done, remind me to\n\n")[1],
+		`- List my site under Your sites at ${appUrl}/newsletters/form if you used the script, so the form only shows there. With the HTML form, leave that list empty: a plain form stops working once sites are listed.`,
+		"only what's left"
+	);
+
+	const waiting = prompt({}, { isOn: false, hasPlan: false }).text;
+	assert.ok(waiting.includes(`- Turn on Take signups on your site at ${appUrl}/newsletters/form, then save. Until then, the form says signups are closed.`));
+	assert.ok(waiting.includes(`- Pick a plan at ${appUrl}/billing: the form takes signups once I have one.`));
+
+	const listed = prompt({ enabled: true, allowedDomains: ["example.com", "blog.dev"] });
+	assert.equal(listed.code.html, null);
+	assert.ok(listed.text.includes("It only works on the sites I listed in MailCheap (example.com, blog.dev), so use the script"));
+	assert.ok(!listed.text.includes("## HTML") && !listed.text.includes("<form"), "no plain form to pick");
+	assert.ok(listed.text.endsWith(`- Add my site under Your sites at ${appUrl}/newsletters/form if it isn't one of example.com, blog.dev: the form only shows on the sites listed there.`));
 });
 
 test("the frame proves a browser sent its form only where BotID runs, and never in the preview", () => {
@@ -82,6 +134,15 @@ test("the frame proves a browser sent its form only where BotID runs, and never 
 	assert.ok(!page({ botId: true, isPreview: true }).includes("initBotId"));
 });
 
+test("the frame declares the form's color scheme, so a visitor in dark mode gets no backdrop behind it", async () => {
+	const page = renderFormPage({ newsletter: { name: "Field notes", theme: {} }, settings: toSignupFormSettings({}), endpoint: "#", token: "t" });
+	assert.ok(page.includes(`:root{color-scheme:${FRAME_COLOR_SCHEME}}`));
+	const script = await readFile(new URL("../public/embed.js", import.meta.url), "utf8");
+	assert.ok(script.includes(`color-scheme:${FRAME_COLOR_SCHEME}`), "the frame on the site");
+	const preview = await readFile(new URL("../components/FormEmbed.jsx", import.meta.url), "utf8");
+	assert.ok(preview.includes(`scheme-${FRAME_COLOR_SCHEME.replace(" ", "-")}`), "the dashboard's preview");
+});
+
 test("the card's headline follows the newsletter until its owner writes one, and an empty one shows nothing", () => {
 	const newsletter = { name: "Field notes", description: "One idea a week.", theme: {} };
 	const settings = (signupForm) => toSignupFormSettings(signupForm);
@@ -93,7 +154,7 @@ test("the card's headline follows the newsletter until its owner writes one, and
 	assert.equal(getSignupFormProblem(settings({ headline: "x".repeat(81) })), "Keep the headline under 80 characters");
 
 	const html = (signupForm) =>
-		getEmbedCode({ appUrl: "https://mailcheap.test", newsletterId: NEWSLETTER_ID, settings: settings(signupForm), theme: {}, newsletter }).html;
+		getEmbedCode({ appUrl: "https://mailcheap.test", formId: NEWSLETTER_ID, settings: settings(signupForm), theme: {}, newsletter }).html;
 	assert.ok(!html({}).includes("Field notes"), "inline: the form alone");
 	const card = html({ layout: "card", headline: "<b>Join</b>" });
 	assert.ok(card.startsWith("<div ") && card.endsWith("</div>"));
@@ -129,6 +190,9 @@ describe("signups from forms on other sites", () => {
 			frame: await import("../app/embed/[id]/route.js"),
 			done: await import("../app/embed/[id]/done/route.js"),
 			botid: await import("../app/embed/botid/route.js"),
+			formsPage: await import("../app/(app)/newsletters/form/page.js"),
+			formPage: await import("../app/(app)/newsletters/form/[formId]/page.js"),
+			TooltipProvider: (await import("../components/ui/tooltip.jsx")).TooltipProvider,
 			tokens: await import("../lib/signup-form-token.js"),
 			Account: (await import("../models/Account.js")).default,
 			Contact: (await import("../models/Contact.js")).default,
@@ -206,6 +270,38 @@ describe("signups from forms on other sites", () => {
 		assert.ok(html.includes("Back to reader-blog.example"));
 	});
 
+	test("the plain form's fields posted with fetch answer in JSON, as the AI agent's prompt says", async () => {
+		const user = await customer("embed-fetch@example.com");
+		const response = await post(user.newsletterId, { email: "fetched@example.org", website: "" }, {
+			json: false,
+			headers: { accept: "application/json", origin: "https://agent-site.example" },
+		});
+		assert.equal(response.status, 200);
+		assert.deepEqual(await response.json(), { ok: true, pending: false, inbox: null });
+		assert.equal((await findContact(user, "fetched@example.org")).sourceDomain, "agent-site.example");
+		const refused = await post(user.newsletterId, { email: "nope" }, { json: false, headers: { accept: "application/json", origin: "https://agent-site.example" } });
+		assert.deepEqual([refused.status, await refused.json()], [400, { error: "Enter a valid email" }]);
+	});
+
+	test("a signup form's page starts on the AI agent's prompt, before the script and the HTML", async () => {
+		const user = await customer("embed-agent@example.com");
+		const page = await as(user, () => m.formPage.default({ params: Promise.resolve({ formId: user.newsletterId }) }));
+		const html = renderToStaticMarkup(createElement(m.TooltipProvider, null, page));
+		const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>([\s\S]*?)<\/button>/g)].map(([tag, label]) => ({
+			label: label.replace(/<[^>]+>/g, "").trim(),
+			isActive: tag.includes('aria-selected="true"'),
+		}));
+		assert.deepEqual(tabs.map(({ label }) => label), ["AI agent", "Script", "HTML"]);
+		assert.deepEqual(tabs.filter(({ isActive }) => isActive).map(({ label }) => label), ["AI agent"], "the prompt shows first");
+		const prompt = html.match(/<figure\b(?:(?!<\/figure>)[\s\S])*>Prompt<\/span>[\s\S]*?<\/figure>/)?.[0] ?? "";
+		assert.match(prompt, /Add the signup form of my newsletter, embed-agent, to my website\./);
+		assert.match(prompt, /<button[^>]*>(?:(?!<\/button>)[\s\S])*<span aria-live="polite">Copy<\/span><\/button>/, "Copy says so, next to its icon");
+		assert.match(prompt, /<button[^>]*aria-expanded="false"[^>]*>Show more/, "its first lines, then Show more");
+		assert.doesNotMatch(html, /Where to paste it/, "the agent knows where: that link is for the script and the HTML");
+		assert.doesNotMatch(prompt, /overflow-y-auto|overflow-auto/, "it never scrolls on its own, so the page scrolls past it");
+		assert.match(html, /For the AI agent that builds your site, like Cursor, Claude Code, Codex or Lovable/);
+	});
+
 	test("the framed form answers in JSON, follows confirmed opt-in and sends the confirmation email", async () => {
 		const user = await customer("embed-framed@example.com", { requireConfirmation: "on" });
 		const response = await post(user.newsletterId, { email: "framed@example.org", token: token(user.newsletterId, "https://site.example") });
@@ -223,7 +319,7 @@ describe("signups from forms on other sites", () => {
 		const user = await customer("embed-welcome@example.com", {
 			welcomeEnabled: "on",
 			welcomeSubject: "Welcome",
-			welcomeMarkdown: "Thanks for joining.",
+			welcomeContent: "Thanks for joining.",
 		});
 		const response = await post(user.newsletterId, { email: "welcomed@example.org", token: token(user.newsletterId, "https://site.example") });
 		assert.equal((await response.json()).pending, false);
@@ -241,6 +337,13 @@ describe("signups from forms on other sites", () => {
 		const other = await customer("embed-unnamed@example.com");
 		await post(other.newsletterId, { email: "unnamed@example.org", first_name: "Bob", token: token(other.newsletterId, "https://site.example") });
 		assert.equal((await findContact(other, "unnamed@example.org")).firstName, undefined);
+	});
+
+	test("a visitor can't tag themselves: the form ignores tags it's sent, which only the API takes", async () => {
+		const user = await customer("embed-untagged@example.com");
+		const response = await post(user.newsletterId, { email: "picked@example.org", tags: ["paid"], token: token(user.newsletterId, "https://site.example") });
+		assert.equal(response.status, 200);
+		assert.equal((await findContact(user, "picked@example.org")).tags, undefined);
 	});
 
 	test("someone who unsubscribed confirms by email before they're back, even with confirmed opt-in off", async () => {
@@ -470,6 +573,86 @@ describe("signups from forms on other sites", () => {
 		const refused = await callApi("PATCH", `/api/v1/newsletters/${user.newsletterId}`, { key, body: { signupForm: { allowedDomains: ["not a site"] } } });
 		assert.equal(refused.status, 400);
 		assert.match(refused.body.error.message, /not a site isn't a site's address/);
+	});
+
+	test("a newsletter has several forms: each its own code, display and tag, all following the switch and its sites", async () => {
+		const user = await customer("embed-many@example.com");
+		const { key } = await as(user, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })));
+		const base = `/api/v1/newsletters/${user.newsletterId}/signup-forms`;
+		const created = await callApi("POST", base, { key, body: { name: "Popup", display: "popup", trigger: "exit", tag: "From popup" } });
+		assert.ok(created.status < 300, JSON.stringify(created.body));
+		const formId = created.body.id;
+		assert.notEqual(formId, user.newsletterId);
+		assert.deepEqual([created.body.first, created.body.display, created.body.trigger, created.body.tag], [false, "popup", "exit", "from popup"]);
+		assert.ok(created.body.script.includes(`data-form="${formId}"`) && created.body.script.includes('data-display="popup"'));
+		assert.equal(created.body.html, null, "a popup only comes as the script");
+
+		const listed = await callApi("GET", base, { key });
+		assert.deepEqual(listed.body.forms.map(({ name, first }) => [name, first]), [["Main form", true], ["Popup", false]]);
+
+		const response = await post(formId, { email: "popped@example.org", token: token(formId, "https://site.example") });
+		assert.equal(response.status, 200);
+		const contact = await findContact(user, "popped@example.org");
+		assert.deepEqual([contact.source, contact.tags], ["embed", ["from popup"]]);
+		const fromMain = await post(user.newsletterId, { email: "main@example.org", token: token(user.newsletterId, "https://site.example") });
+		assert.equal(fromMain.status, 200);
+		assert.equal((await findContact(user, "main@example.org")).tags, undefined, "the main form has no tag");
+		assert.equal((await post(formId, { email: "x@example.org", token: token(user.newsletterId, "https://site.example") })).status, 400, "another form's token");
+
+		const renamed = await callApi("PATCH", `${base}/${formId}`, { key, body: { name: "Exit popup", tag: null } });
+		assert.deepEqual([renamed.body.name, renamed.body.display, renamed.body.tag], ["Exit popup", "popup", null]);
+		const refused = await callApi("PATCH", `${base}/${formId}`, { key, body: { display: "banner" } });
+		assert.equal(refused.status, 400);
+
+		const frame = () => m.frame.GET(new Request(`http://localhost:3000/embed/${formId}`), { params: Promise.resolve({ id: formId }) });
+		assert.equal((await frame()).status, 200);
+		await callApi("PATCH", `/api/v1/newsletters/${user.newsletterId}`, { key, body: { signupForm: { enabled: false } } });
+		assert.equal((await frame()).status, 404, "the switch turns every form off");
+		await callApi("PATCH", `/api/v1/newsletters/${user.newsletterId}`, { key, body: { signupForm: { enabled: true } } });
+
+		assert.equal((await callApi("DELETE", `${base}/${user.newsletterId}`, { key })).status, 409, "the first form stays");
+		assert.ok((await callApi("DELETE", `${base}/${formId}`, { key })).status < 300);
+		assert.equal((await frame()).status, 404);
+		assert.equal((await post(formId, { email: "late@example.org", token: token(formId, "https://site.example") })).status, 404);
+
+		const other = await customer("embed-many-other@example.com");
+		const { key: otherKey } = await as(other, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })));
+		const theirs = await callApi("POST", `/api/v1/newsletters/${other.newsletterId}/signup-forms`, { key: otherKey, body: {} });
+		assert.equal(theirs.body.name, "Form 2");
+		const crossed = await callApi("PATCH", `${base}/${theirs.body.id}`, { key, body: { name: "Mine" } });
+		assert.equal(crossed.status, 404, "another newsletter's form isn't found");
+	});
+
+	test("each form counts the people it brought, older signups going to the first form and unconfirmed ones left out", async () => {
+		const user = await customer("embed-counts@example.com");
+		const { key } = await as(user, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })));
+		const created = await callApi("POST", `/api/v1/newsletters/${user.newsletterId}/signup-forms`, { key, body: { name: "Blog" } });
+		const formId = created.body.id;
+		for (const [id, email] of [[formId, "blog-1@example.org"], [formId, "blog-2@example.org"], [user.newsletterId, "home@example.org"]]) {
+			assert.equal((await post(id, { email, token: token(id, "https://site.example") })).status, 200);
+		}
+		assert.equal(String((await findContact(user, "blog-1@example.org")).sourceFormId), formId);
+		await m.Contact.create([
+			{ accountId: user.accountId, newsletterId: user.newsletterId, email: "before@example.org", source: "embed" },
+			{ accountId: user.accountId, newsletterId: user.newsletterId, email: "unconfirmed@example.org", source: "embed", sourceFormId: formId, status: "pending" },
+			{ accountId: user.accountId, newsletterId: user.newsletterId, email: "imported@example.org", source: "import" },
+		]);
+
+		const { countSignupFormSignups } = await import("../lib/signup-form-signups.js");
+		const counts = await countSignupFormSignups({ accountId: user.accountId, newsletterId: user.newsletterId });
+		assert.deepEqual(counts, { [user.newsletterId]: 2, [formId]: 2 });
+	});
+
+	test("every form of a newsletter shares its signup limit", async (t) => {
+		t.mock.method(console, "warn", () => {});
+		const user = await customer("embed-shared-limit@example.com");
+		const { key } = await as(user, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })));
+		const { body } = await callApi("POST", `/api/v1/newsletters/${user.newsletterId}/signup-forms`, { key, body: { name: "Slide-in", display: "slide-in" } });
+		const { perNewsletter } = SIGNUP_FORM_RATE_LIMITS;
+		const { isRateLimited } = await import("../lib/rate-limit.js");
+		for (let index = 0; index < perNewsletter.limit; index++) await isRateLimited({ ...perNewsletter, key: user.newsletterId });
+		const refused = await post(body.id, { email: "slid@example.org", token: token(body.id, "https://site.example") });
+		assert.equal(refused.status, 429);
 	});
 
 	test("the done page only says what the form did, and nothing for a link someone changed", async () => {

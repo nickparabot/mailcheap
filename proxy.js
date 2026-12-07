@@ -12,9 +12,9 @@ const NOT_FOUND_PATH = "/_not-on-this-server";
 const BOTID_PATH_PREFIX = "/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/";
 
 // Reachable without a session: recipients, mail providers, AWS, Stripe, QStash, Vercel Cron, API-key
-// and OAuth clients (REST and MCP, OAuth discovery), the docs, the help center, their search index,
-// uptime checks and uploaded images (/media). The consent page checks the session itself, so a signed-out
-// visitor goes to sign-in with the app's request.
+// and OAuth clients (REST and MCP, OAuth discovery), OpenAI's domain check, the docs, the help center, their
+// search index, uptime checks and uploaded images (/media). The consent page checks the session itself, so a
+// signed-out visitor goes to sign-in with the app's request.
 const PUBLIC_PATHS = [
 	/^\/api\/health$/,
 	/^\/favicon\.ico$/,
@@ -22,7 +22,7 @@ const PUBLIC_PATHS = [
 	/^\/opengraph-image(-\w+)?$/,
 	/^\/signin$/,
 	/^\/oauth\/consent$/,
-	/^\/\.well-known\/(oauth-protected-resource(\/mcp)?|oauth-authorization-server|openid-configuration)$/,
+	/^\/\.well-known\/(oauth-protected-resource(\/mcp)?|oauth-authorization-server|openid-configuration|openai-apps-challenge)$/,
 	/^\/docs(\/.*)?$/,
 	/^\/help(\/.*)?$/,
 	/^\/search-index\.json$/,
@@ -38,6 +38,8 @@ const PUBLIC_PATHS = [
 	/^\/p\//,
 	/^\/archive\//,
 	/^\/api\/unsubscribe$/,
+	/^\/api\/confirm$/,
+	/^\/api\/keep$/,
 	/^\/api\/views$/,
 	/^\/summary\/[A-Za-z0-9_.-]+$/,
 	/^\/api\/summary\/unsubscribe$/,
@@ -55,7 +57,10 @@ const PUBLIC_PATHS = [
 const ARCHIVE_HOST_PATHS = [
 	/^\/unsubscribe$/,
 	/^\/api\/unsubscribe$/,
+	/^\/api\/confirm$/,
+	/^\/api\/keep$/,
 	/^\/api\/views$/,
+	/^\/api\/website-code$/,
 	/^\/confirm$/,
 	/^\/keep$/,
 	/^\/o\//,

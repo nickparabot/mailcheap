@@ -4,14 +4,17 @@ import { after, afterEach, before, describe, test } from "node:test";
 import mongoose from "mongoose";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { PROVIDER_OUTAGE_MESSAGE } from "../lib/actions/errors.js";
 import { decryptSecret } from "../lib/credentials.js";
-import { activate, as, catchRedirect, form, jsonRequest, platformEmails, signIn, startTestApp, withEnv } from "./helpers/app.mjs";
+import { activate, addAuthor, as, catchRedirect, form, jsonRequest, platformEmails, signIn, startTestApp, telegramMessages, withEnv } from "./helpers/app.mjs";
 import { POSTSHIBA, POSTSHIBA_ENV, createFakePostshiba } from "./helpers/postshiba.mjs";
 import { txts } from "./stubs/dns-check.mjs";
 import { published } from "./stubs/qstash.mjs";
 import { dnsRecords } from "./stubs/dns-broker.mjs";
 
 // PostShiba as the provider, through the real actions and jobs, with PostShiba answered in memory.
+const TELEGRAM = { TELEGRAM_BOT_TOKEN: "123456:test-bot-token-never-logged", TELEGRAM_CHAT_ID: "424242" };
+const REFUSED_LOGIN = { path: /^\/inject$/, status: 401, body: { error: "authentication failed" } };
 let app;
 let fake;
 let m;
@@ -45,6 +48,7 @@ async function createNewsletter(user, slug, fields = {}) {
 	);
 	user.newsletterId = url.split("/").at(-1);
 	user.slug = slug;
+	await addAuthor(user);
 }
 
 function saveFrom(user, fromEmail) {
@@ -113,7 +117,9 @@ before(async () => {
 		TooltipProvider: (await import("../components/ui/tooltip.jsx")).TooltipProvider,
 		dashboard: await import("../lib/actions/dashboard.js"),
 		admin: await import("../app/admin/actions.js"),
+		notifications: await import("../app/(app)/(notifications)/actions.js"),
 		sending: await import("../lib/sending.js"),
+		postshibaStatus: await import("../lib/postshiba-status.js"),
 		sendBatchRoute: await import("../app/api/jobs/send-batch/route.js"),
 		webhookRoute: await import("../app/api/webhooks/postshiba/route.js"),
 		billing: await import("../lib/billing.js"),
@@ -122,6 +128,7 @@ before(async () => {
 		providers: await import("../lib/email-provider/index.js"),
 		postshibaAdapter: await import("../lib/email-provider/postshiba.js"),
 		Account: (await import("../models/Account.js")).default,
+		Alert: (await import("../models/Alert.js")).default,
 		Campaign: (await import("../models/Campaign.js")).default,
 		Contact: (await import("../models/Contact.js")).default,
 		Domain: (await import("../models/Domain.js")).default,
@@ -205,18 +212,27 @@ describe("PostShiba tenants", () => {
 
 	test("when two plan starts race to create the tenant, the one that loses tries again and nobody is alerted", async () => {
 		const user = await signIn("ps-race@example.com");
-		const alerts = () => platformEmails.filter(({ subject }) => subject === "[MailCheap] PostShiba tenant not created").length;
-		const before = alerts();
 		fake.fail({ method: "POST", path: /\/tenants$/, status: 500, body: { error: "Internal Server Error" } });
 		await m.billing.applySubscription(await loadAccount(user), subscription("ps-race"));
 		const account = await loadAccount(user);
 		assert.ok(account.postshiba.provisionedAt, "set up on the second try");
 		assert.equal([...fake.state.tenants.values()].filter((tenant) => tenant.slug === `mc-${user.accountId}`).length, 1);
-		assert.equal(alerts(), before, "no alert");
+		assert.equal(await m.Alert.exists({ accountId: null, key: `tenant-failed:${user.accountId}` }), null, "no alert");
 	});
 });
 
 describe("PostShiba domains", () => {
+	test("a domain another PostShiba account verified is taken, said without naming PostShiba or asking to try again, and a subdomain goes through", async () => {
+		const user = await signIn("ps-elsewhere@example.com");
+		await activate(user);
+		fake.fail({ method: "POST", path: /\/sending_domains$/, status: 422, body: { errors: ["Name is already verified on another account"] } });
+		assert.deepEqual(await as(user, () => m.domains.addDomainAction(null, form({ domain: "elsewhere.dev" }))), {
+			error: "elsewhere.dev is already taken. Add a subdomain instead, like mail.elsewhere.dev, or another domain.",
+		});
+		assert.equal(await m.Domain.exists({ accountId: user.accountId, domain: "elsewhere.dev" }), null, "nothing kept, so it can be added once it's free");
+		assert.deepEqual(await as(user, () => m.domains.addDomainAction(null, form({ domain: "mail.elsewhere.dev" }))), { ok: true, domain: "mail.elsewhere.dev" });
+	});
+
 	test("an own domain gets PostShiba's DKIM and rp. CNAMEs, in the account's tenant, and Check now stays within the budget", async () => {
 		const user = await signIn("ps-domain@example.com");
 		await activate(user);
@@ -247,6 +263,12 @@ describe("PostShiba domains", () => {
 		await m.Domain.updateOne({ accountId: user.accountId, _id: domain._id }, { $set: { checkedAt: new Date(Date.now() - 120_000) } });
 		await as(user, () => m.domains.checkDomainAction(String(domain._id)));
 		assert.deepEqual([verifyCalls(), reads()], [6, readsBefore + 1], "over the account's share: a read instead");
+
+		fake.fail({ method: "DELETE", path: /\/sending_domains\/[^/]+$/, throws: new DOMException("The operation was aborted due to timeout", "TimeoutError") });
+		const { failure } = await as(user, () => m.dashboard.runDashboardAction("remove_domain", { id: String(domain._id) }));
+		assert.deepEqual(failure, { code: "unavailable", message: PROVIDER_OUTAGE_MESSAGE }, "PostShiba timing out: try again, not an internal error");
+		assert.ok(await m.Domain.exists({ accountId: user.accountId, _id: domain._id }), "it stays, here and at PostShiba");
+		assert.equal(fake.state.domains.has(domain.providerDomainId), true);
 
 		assert.deepEqual(await as(user, () => m.domains.removeDomainAction(String(domain._id))), { ok: true, removed: "letters.dev" });
 		assert.equal(fake.state.domains.has(domain.providerDomainId), false);
@@ -536,8 +558,120 @@ describe("PostShiba sending", () => {
 		fake.fail({ method: "POST", path: /\/sends$/, status: 403, body: { error: "kyc_required", field: "to" } });
 		assert.match((await as(user, () => m.campaigns.sendTestCampaign(id))).error, /hasn't approved production sending/);
 		const toAdmins = platformEmails.slice(emailsBefore).filter(({ to }) => to.includes("admin@example.com"));
-		assert.deepEqual(toAdmins.map(({ subject }) => subject), ["[MailCheap] PostShiba refuses MailCheap's sends"], "the campaign and the test are the same problem");
+		assert.deepEqual(toAdmins.map(({ subject }) => subject), ["[MailCheap] Action needed: PostShiba refuses MailCheap's sends"], "the campaign and the test are the same problem");
 		assert.match(toAdmins[0].text, new RegExp(`Account ${user.accountId}: PostShiba hasn't approved production sending yet \\(kyc_required\\)\\.\\nReaders' emails are refused until PostShiba approves the team\\.`));
+	});
+
+	test("PostShiba refusing an account's login once puts the batch back 10 minutes later, and only the admin page hears of it", async () => {
+		const user = await customer("ps-refused@example.com", "ps-refused");
+		await importContacts(user, ["blip@example.org"]);
+		const id = await draft(user, "Blip");
+		await withEnv(TELEGRAM, async () => {
+			const before = { emails: platformEmails.length, telegram: telegramMessages.length };
+			fake.fail(REFUSED_LOGIN);
+			assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
+			const response = await runNextJob();
+			assert.equal((await response.json()).republished, true);
+			assert.ok(published.at(-1).notBefore >= Math.floor(Date.now() / 1000) + 590, "10 minutes later");
+			assert.equal((await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean()).status, "sending", "not paused");
+			assert.deepEqual(platformEmails.slice(before.emails), [], "neither its owner nor the admins are emailed");
+			assert.equal(telegramMessages.length, before.telegram);
+			const alert = await m.Alert.findOne({ accountId: null, key: `credential-refused:${user.accountId}` }).lean();
+			assert.equal(alert.occurrences.at(-1).detail, `Account ${user.accountId}: PostShiba refused the account's SMTP credential (401).`);
+
+			await runJobs();
+			assert.equal((await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean()).status, "sent", "it went out on the next try");
+		});
+	});
+
+	test("refused three times within the hour, a campaign pauses for its owner, and a second account refused within the hour alerts the admins", async () => {
+		await m.Alert.updateMany({ key: /^credential-refused:/ }, { $set: { lastSeenAt: new Date(Date.now() - 2 * 3_600_000) } });
+		const user = await customer("ps-refused-again@example.com", "ps-refused-again");
+		const other = await customer("ps-refused-too@example.com", "ps-refused-too");
+		await importContacts(user, ["again@example.org"]);
+		await importContacts(other, ["too@example.org"]);
+		const id = await draft(user, "Again");
+		const otherId = await draft(other, "Too");
+		await withEnv({ ...TELEGRAM, URGENT_REPLY_TO: "owner-help@example.com" }, async () => {
+			const before = { emails: platformEmails.length, telegram: telegramMessages.length };
+			fake.fail({ ...REFUSED_LOGIN, times: 3 });
+			await as(user, () => m.campaigns.sendCampaign(id, {}));
+			await runJobs();
+			const campaign = await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean();
+			assert.deepEqual([campaign.status, campaign.pauseReason], ["paused", "PostShiba refused the account's SMTP credential (401)"]);
+			assert.equal(await m.Message.countDocuments({ accountId: user.accountId, campaignId: id, status: "queued" }), 1, "waits for the resume");
+			const told = platformEmails.slice(before.emails).map(({ to, subject, reply_to }) => [to.join(), subject, reply_to]);
+			assert.deepEqual(told, [["ps-refused-again@example.com", "[MailCheap] Campaign paused", "hello@mailcheap.ai"]], "its owner, not the admins, and a resume lifts it");
+			assert.equal(telegramMessages.length, before.telegram);
+
+			fake.fail(REFUSED_LOGIN);
+			await as(other, () => m.campaigns.sendCampaign(otherId, {}));
+			await runNextJob();
+			const toAdmins = platformEmails.slice(before.emails).filter(({ to }) => to.includes("admin@example.com"));
+			assert.deepEqual(toAdmins.map(({ subject }) => subject), ["[MailCheap] Action needed: PostShiba refuses MailCheap's sends"]);
+			assert.match(toAdmins[0].text, new RegExp(`It refused the logins of 2 accounts within the hour, account ${other.accountId} last`));
+			assert.deepEqual(
+				telegramMessages.slice(before.telegram).map(({ text }) => text.split("\n")[0]),
+				["<b>MailCheap</b> · PostShiba refuses MailCheap's sends"]
+			);
+			await runJobs();
+			assert.equal((await m.Campaign.findOne({ accountId: other.accountId, _id: otherId }).lean()).status, "sent");
+		});
+	});
+
+	test("PostShiba refusing a paying customer's domain pauses their campaign and tells the admins on Telegram: the newsletter, its plan, the emails waiting and never a reader's address", async () => {
+		const user = await customer("ps-suspended@example.com", "ps-suspended");
+		await importContacts(user, ["first-reader@example.org", "second-reader@example.org"]);
+		const id = await draft(user, "Suspended");
+		await withEnv({ ...TELEGRAM, URGENT_REPLY_TO: "owner-help@example.com" }, async () => {
+			const before = { emails: platformEmails.length, telegram: telegramMessages.length };
+			const errors = ["first-reader@example.org: 550 domain_suspended\nstack traceback:\n\t[C]: in function 'kumo.reject'"];
+			fake.fail({ path: /^\/inject$/, status: 200, body: { success_count: 0, fail_count: 1, failed_recipients: ["first-reader@example.org"], errors } });
+			await as(user, () => m.campaigns.sendCampaign(id, {}));
+			await runJobs();
+			assert.equal((await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean()).status, "paused");
+			assert.equal(await m.Message.countDocuments({ accountId: user.accountId, campaignId: id, status: "queued" }), 2, "both wait for the resume");
+
+			const emails = platformEmails.slice(before.emails);
+			const toOwner = emails.filter(({ to }) => to.includes("ps-suspended@example.com"));
+			assert.deepEqual(toOwner.map(({ subject }) => subject), ["[MailCheap] Campaign paused"]);
+			assert.equal(toOwner[0].reply_to, "owner-help@example.com", "they can't lift it: their reply reaches an admin's own inbox");
+			assert.deepEqual(
+				emails.filter(({ to }) => to.includes("admin@example.com")),
+				[],
+				"a paying customer's domain stays off email; the support agent reads the collection"
+			);
+			const telegram = telegramMessages.slice(before.telegram);
+			assert.deepEqual(telegram.map(({ text }) => text.split("\n")[0]), ["<b>MailCheap</b> · A paying customer can't send"]);
+			assert.match(telegram[0].text, /ps-suspended \(ps-suspended\.dev, Starter plan\): PostShiba refuses its emails \(domain_suspended\)\. Its campaign paused with 2 emails waiting\./);
+			assert.match(telegram[0].text, /Nothing on their dashboard lifts it: ask PostShiba why, or lift it there\. The campaign goes on by itself once it's lifted\./);
+			assert.match(telegram[0].text, new RegExp(`/admin/campaigns/${id}`));
+			assert.doesNotMatch(telegram[0].text, /reader@|stack traceback/);
+		});
+	});
+
+	test("PostShiba refusing a newsletter's signup emails tells the admins once a day, each refusal counted", async () => {
+		const user = await customer("ps-signups@example.com", "ps-signups");
+		await as(user, () =>
+			m.newsletters.saveNewsletter(
+				null,
+				form({ id: user.newsletterId, name: user.slug, slug: user.slug, fromName: "Jane", fromEmail: "hello@ps-signups.dev", postalAddress: "1 Main St", welcomeEnabled: "on", welcomeSubject: "Welcome", welcomeContent: "Thanks for joining." })
+			)
+		);
+		await withEnv(TELEGRAM, async () => {
+			const before = { emails: platformEmails.length, telegram: telegramMessages.length };
+			fake.fail({ method: "POST", path: /\/sends$/, status: 403, body: { error: "domain_suspended", field: "from", message: "is suspended" }, times: 2 });
+			await welcomeNewContact(user, "signup-one@example.org");
+			await welcomeNewContact(user, "signup-two@example.org");
+			assert.equal(await m.Message.countDocuments({ accountId: user.accountId, kind: "welcome", status: "failed" }), 2);
+
+			const alert = await m.Alert.findOne({ accountId: null, key: `customer-blocked:${user.newsletterId}` }).lean();
+			assert.equal(alert.count, 2);
+			assert.deepEqual(alert.occurrences.map(({ emailed }) => emailed), [false, false], "recorded, not emailed");
+			assert.match(alert.occurrences[0].detail, /ps-signups \(ps-signups\.dev, Starter plan\): PostShiba refuses its emails \(domain_suspended\)\. Its welcome emails fail\./);
+			assert.deepEqual(platformEmails.slice(before.emails).filter(({ to }) => to.includes("admin@example.com")), []);
+			assert.equal(telegramMessages.length - before.telegram, 1);
+		});
 	});
 
 	test("a welcome email PostShiba throttles is retried later with the same Idempotency-Key", async () => {
@@ -554,7 +688,7 @@ describe("PostShiba sending", () => {
 					postalAddress: "1 Main St",
 					welcomeEnabled: "on",
 					welcomeSubject: "Welcome",
-					welcomeMarkdown: "Thanks for joining.",
+					welcomeContent: "Thanks for joining.",
 				})
 			)
 		);
@@ -572,6 +706,51 @@ describe("PostShiba sending", () => {
 		await runJobs();
 		assert.equal(fake.state.sends.at(-1).key, String(message._id));
 		assert.equal((await m.Message.findOne({ accountId: user.accountId, _id: message._id }).lean()).status, "sent");
+	});
+
+	test("a welcome email PostShiba doesn't answer waits for QStash's next try, and only its last try failing alerts, saying why", async () => {
+		const user = await customer("ps-slow@example.com", "ps-slow");
+		await as(user, () =>
+			m.newsletters.saveNewsletter(
+				null,
+				form({
+					id: user.newsletterId,
+					name: user.slug,
+					slug: user.slug,
+					fromName: "Jane",
+					fromEmail: "hello@ps-slow.dev",
+					postalAddress: "1 Main St",
+					welcomeEnabled: "on",
+					welcomeSubject: "Welcome",
+					welcomeContent: "Thanks for joining.",
+				})
+			)
+		);
+		const timedOut = `PostShiba POST /api/v1/teams/${POSTSHIBA.teamId}/clusters/${POSTSHIBA.transactionalClusterId}/sends: timed out`;
+		const failNextSend = () => fake.fail({ method: "POST", path: /\/sends$/, throws: new DOMException("The operation was aborted due to timeout", "TimeoutError") });
+		await withEnv(TELEGRAM, async () => {
+			failNextSend();
+			const queued = await welcomeNewContact(user, "slow-reader@example.org");
+			assert.deepEqual([queued.retry, queued.error], [true, timedOut]);
+			const message = await m.Message.findOne({ accountId: user.accountId, kind: "welcome" }).lean();
+			assert.equal(message.status, "queued", "kept for the next try");
+			const job = published.at(-1);
+			const run = (retried) => m.sendBatchRoute.POST(jsonRequest(job.url, { method: "POST", body: job.body, headers: { "upstash-retried": String(retried) } }));
+			const before = telegramMessages.length;
+
+			failNextSend();
+			const response = await run(2);
+			assert.equal(response.status, 503, "QStash tries it again later");
+			assert.equal((await response.json()).error, timedOut);
+			assert.equal(telegramMessages.length, before, "not before its last try");
+
+			failNextSend();
+			assert.equal((await run(3)).status, 503);
+			assert.ok(telegramMessages.at(-1).text.includes(`\n\n/api/jobs/send-batch failed 4 times in a row: ${timedOut}.\n`), telegramMessages.at(-1).text);
+
+			await runJobs();
+			assert.equal((await m.Message.findOne({ accountId: user.accountId, _id: message._id }).lean()).status, "sent", "it goes out once PostShiba answers");
+		});
 	});
 });
 
@@ -604,7 +783,7 @@ describe("Feedback-ID on every email", () => {
 		await as(user, () =>
 			m.newsletters.saveNewsletter(
 				null,
-				form({ id: user.newsletterId, name: user.slug, slug: user.slug, fromName: "Jane", fromEmail: "hello@ps-feedback.dev", postalAddress: "1 Main St", welcomeEnabled: "on", welcomeSubject: "Welcome", welcomeMarkdown: "Thanks for joining." })
+				form({ id: user.newsletterId, name: user.slug, slug: user.slug, fromName: "Jane", fromEmail: "hello@ps-feedback.dev", postalAddress: "1 Main St", welcomeEnabled: "on", welcomeSubject: "Welcome", welcomeContent: "Thanks for joining." })
 			)
 		);
 		const sent = fake.state.sends.length;
@@ -642,6 +821,72 @@ describe("clusters", () => {
 		assert.deepEqual([injected.tenantId, injected.body.recipients], [tenant.tenantId, [{ email: "cold@example.org" }]]);
 		assert.equal(JSON.parse(injected.body.content.headers["X-Capsule-Unique-Args"]).kind, "last-chance");
 		assert.equal(provider.getSendLane("last-chance").name, "postshiba-bulk", "paced with the issues");
+	});
+});
+
+describe("IP pools", () => {
+	const poolHeaders = (injects) => injects.map(({ body }) => body.content.headers["X-Capsule-Pool"] ?? null);
+
+	async function sendIssue(user, subject) {
+		const id = await draft(user, subject);
+		const before = fake.state.injects.length;
+		assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
+		await runJobs();
+		return fake.state.injects.slice(before);
+	}
+
+	test("an account an admin puts on an IP pool sends its readers' later issues with the pool's header, and nothing else changes", async () => {
+		const user = await customer("ps-pool@example.com", "ps-pool");
+		const other = await customer("ps-no-pool@example.com", "ps-no-pool");
+		const readers = ["pool1@example.org", "pool2@example.org"];
+		await importContacts(user, readers);
+		await importContacts(other, readers);
+		await m.Account.updateOne({ _id: user.accountId }, { $set: { "postshiba.ipPool": { name: "vip", share: 100 } } });
+
+		assert.deepEqual(poolHeaders(await sendIssue(user, "First")), [null, null], "first emails stay on the cluster's own IPs");
+		const later = await sendIssue(user, "Second");
+		assert.deepEqual(poolHeaders(later), ["vip", "vip"]);
+		assert.ok(later.every(({ username }) => username === user.account.postshiba.bulkCredential.username), "on the same cluster and login");
+		await sendIssue(other, "First");
+		assert.deepEqual(poolHeaders(await sendIssue(other, "Second")), [null, null], "another account's readers");
+
+		const provider = m.postshibaAdapter.postshibaProvider;
+		const tenant = await provider.ensureTenant(await loadAccount(user));
+		const lastChance = { _id: new mongoose.Types.ObjectId(), accountId: user.accountId, kind: "last-chance", campaignId: new mongoose.Types.ObjectId() };
+		await provider.sendEmail({ tenant, message: lastChance, email: { from: "hello@ps-pool.dev", to: readers[0], subject: "Still want it?", html: "<p>Keep it?</p>", text: "Keep it?", headers: {} } });
+		assert.deepEqual(poolHeaders([fake.state.injects.at(-1)]), [null], "last-chance emails stay off it");
+
+		const testId = await draft(user, "Test");
+		const sent = fake.state.sends.length;
+		assert.deepEqual(await as(user, () => m.campaigns.sendTestCampaign(testId)), { ok: true });
+		assert.ok(fake.state.sends.slice(sent).every(({ body }) => !("X-Capsule-Pool" in (body.headers ?? {}))), "test emails too");
+	});
+
+	test("a pool PostShiba can't send from takes the account off it, its emails going out from the cluster's own IPs and the admins told once", async () => {
+		const user = await customer("ps-pool-refused@example.com", "ps-pool-refused");
+		const readers = ["refused1@example.org", "refused2@example.org"];
+		await importContacts(user, readers);
+		await sendIssue(user, "First");
+		await m.Account.updateOne({ _id: user.accountId }, { $set: { "postshiba.ipPool": { name: "detached", share: 100 } } });
+
+		await withEnv(TELEGRAM, async () => {
+			const before = { injects: fake.state.injects.length, telegram: telegramMessages.length };
+			const id = await draft(user, "Second");
+			assert.deepEqual(await as(user, () => m.campaigns.sendCampaign(id, {})), { ok: true });
+			await runJobs();
+			assert.deepEqual(poolHeaders(fake.state.injects.slice(before.injects)), [null, null], "every reader got it");
+			const messages = await m.Message.find({ accountId: user.accountId, campaignId: id }).lean();
+			assert.deepEqual(messages.map(({ status }) => status), ["sent", "sent"]);
+			assert.equal((await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean()).status, "sent");
+			assert.equal((await loadAccount(user)).postshiba.ipPool, undefined);
+			const alert = await m.Alert.findOne({ accountId: null, key: `ip-pool-refused:${user.accountId}` }).lean();
+			assert.equal(alert.occurrences.length, 1, "the rest of the batch skipped the pool");
+			assert.deepEqual(
+				telegramMessages.slice(before.telegram).map(({ text }) => text.split("\n")[0]),
+				["<b>MailCheap</b> · PostShiba refused an IP pool"]
+			);
+		});
+		assert.deepEqual(poolHeaders(await sendIssue(user, "Third")), [null, null], "later issues stay off it");
 	});
 });
 
@@ -717,6 +962,36 @@ describe("the shared address on PostShiba", () => {
 			fake.state.isDnsVisible = true;
 		}
 	});
+
+	test("PostShiba not answering leaves the shared address waiting on the admin page, an error it answers reaches the admins, and the next save sets it up", async () => {
+		await withEnv(TELEGRAM, async () => {
+			const user = await signIn("ps-unanswered@example.com");
+			await activate(user);
+			const before = { emails: platformEmails.length, telegram: telegramMessages.length };
+			const aboutIt = (items, field) => items.filter((item) => item[field].includes("Shared address not set up"));
+			fake.fail({ method: "POST", path: /\/sending_domains$/, throws: new DOMException("The operation was aborted due to timeout", "TimeoutError") });
+			await createNewsletter(user, "ps-unanswered");
+			assert.equal((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).sharedSender, undefined, "the newsletter is saved anyway");
+			const { occurrences } = await m.Alert.findOne({ accountId: null, key: `shared-sender-waiting:${user.newsletterId}` }).lean();
+			assert.deepEqual(occurrences.at(-1), {
+				at: occurrences.at(-1).at,
+				detail: `ps-unanswered.mailcheapmail.com (account ${user.accountId}): PostShiba POST /api/v1/teams/${POSTSHIBA.teamId}/sending_domains: timed out.`,
+				action: "The newsletter's next save or send tries again.",
+				emailed: false,
+				telegram: false,
+			});
+			assert.deepEqual(aboutIt(telegramMessages.slice(before.telegram), "text"), [], "nobody woken up for what passes on its own");
+			assert.deepEqual(aboutIt(platformEmails.slice(before.emails), "subject"), []);
+
+			fake.fail({ method: "POST", path: /\/sending_domains$/, status: 500, body: { error: "Internal Server Error" } });
+			assert.equal((await saveFrom(user, "hello@ps-unanswered.mailcheapmail.com")).ok, true);
+			assert.ok(await m.Alert.exists({ accountId: null, key: `shared-sender-failed:${user.newsletterId}` }));
+			assert.equal(aboutIt(telegramMessages.slice(before.telegram), "text").length, 1, "an error it answers may be about the call itself");
+
+			assert.equal((await saveFrom(user, "hello@ps-unanswered.mailcheapmail.com")).ok, true);
+			assert.equal((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).sharedSender.domain, "ps-unanswered.mailcheapmail.com");
+		});
+	});
 });
 
 describe("PostShiba blocks", () => {
@@ -725,7 +1000,12 @@ describe("PostShiba blocks", () => {
 		const id = await draft(user);
 		await m.Newsletter.updateOne({ accountId: user.accountId, _id: user.newsletterId }, { $set: { welcome: { enabled: true, subject: "Hi", markdown: "Welcome." } } });
 		const admin = await signIn("admin@example.com");
-		assert.deepEqual(await as(admin, () => m.admin.blockAccountAction(String(user.accountId), "Review")), { ok: true });
+		const emailsBefore = platformEmails.length;
+		await withEnv({ URGENT_REPLY_TO: "owner-help@example.com" }, async () => {
+			assert.deepEqual(await as(admin, () => m.admin.blockAccountAction(String(user.accountId), "Review")), { ok: true });
+		});
+		const blocked = platformEmails.slice(emailsBefore).find(({ to }) => to.includes("ps-pause@example.com"));
+		assert.deepEqual([blocked.subject, blocked.reply_to], ["[MailCheap] Account blocked", "owner-help@example.com"], "its owner's reply reaches an admin's own inbox");
 		const tenantId = user.account.postshiba.tenantId;
 		assert.equal(fake.state.tenants.get(tenantId).suspended, true);
 		assert.equal((await loadAccount(user)).postshiba.tenantStatus, "suspended");
@@ -740,6 +1020,44 @@ describe("PostShiba blocks", () => {
 		const resumed = await loadAccount(user);
 		assert.deepEqual([resumed.status, resumed.postshiba.tenantStatus], ["active", "active"]);
 		assert.deepEqual(await as(user, () => m.campaigns.sendTestCampaign(id)), { ok: true });
+		assert.equal(await m.tenants.resumeTenant(user.accountId), true, "already active is a no-op");
+		assert.equal(fake.state.tenants.get(tenantId).suspended, false);
+	});
+
+	test("a plan starting again resumes a suspended tenant, and leaves it suspended while the account is blocked", async () => {
+		const user = await customer("ps-repay@example.com", "ps-repay");
+		const tenantId = user.account.postshiba.tenantId;
+		const admin = await signIn("admin@example.com");
+		assert.deepEqual(await as(admin, () => m.admin.blockAccountAction(String(user.accountId), "Review")), { ok: true });
+		assert.equal(fake.state.tenants.get(tenantId).suspended, true);
+
+		// Plan ends while blocked: the tenant stays suspended, and a new plan must not lift it yet.
+		await m.Account.updateOne(
+			{ _id: user.accountId },
+			{ $set: { subscriptionStatus: "canceled" }, $unset: { stripeSubscriptionId: 1, usage: 1, billingPausedAt: 1 } }
+		);
+		assert.equal(fake.state.tenants.get(tenantId).suspended, true);
+		await m.billing.applySubscription(await loadAccount(user), subscription("ps-repay-blocked"));
+		assert.equal((await loadAccount(user)).subscriptionStatus, "active");
+		assert.equal(fake.state.tenants.get(tenantId).suspended, true, "still blocked: PostShiba stays paused");
+		assert.equal((await loadAccount(user)).postshiba.tenantStatus, "suspended");
+
+		assert.deepEqual(await as(admin, () => m.admin.unblockAccountAction(String(user.accountId))), { ok: true });
+		assert.equal(fake.state.tenants.get(tenantId).suspended, false);
+		assert.equal((await loadAccount(user)).postshiba.tenantStatus, "active");
+
+		// Suspended again without a block (as after a prior plan ended and the tenant was left paused), then pays.
+		fake.state.tenants.get(tenantId).suspended = true;
+		await m.Account.updateOne(
+			{ _id: user.accountId },
+			{
+				$set: { "postshiba.tenantStatus": "suspended", subscriptionStatus: "canceled" },
+				$unset: { stripeSubscriptionId: 1, usage: 1 },
+			}
+		);
+		await m.billing.applySubscription(await loadAccount(user), subscription("ps-repay-again"));
+		assert.equal(fake.state.tenants.get(tenantId).suspended, false);
+		assert.equal((await loadAccount(user)).postshiba.tenantStatus, "active");
 	});
 
 	test("PostShiba's abuse team holding a tenant blocks its account, and unblocking waits for PostShiba", async () => {
@@ -765,5 +1083,107 @@ describe("PostShiba blocks", () => {
 		assert.equal((await loadAccount(user)).status, "paused", "PostShiba lifting its hold doesn't unblock the account");
 		assert.deepEqual(await as(admin, () => m.admin.unblockAccountAction(String(user.accountId))), { ok: true });
 		assert.equal((await loadAccount(user)).status, "active");
+	});
+});
+
+describe("sends PostShiba held", () => {
+	const sendingDomain = (user) => [...fake.state.domains.values()].find(({ name }) => name === `${user.slug}.dev`);
+	const loadCampaign = (user, id) => m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean();
+	const checkResumed = async () => (await m.postshibaStatus.checkPostshibaStatus()).resumed ?? [];
+
+	// A send PostShiba refuses as its domain is suspended, which pauses for the hold.
+	async function holdSend(user, subject = "Held") {
+		Object.assign(sendingDomain(user), { suspended: true, suspended_reason: "paused" });
+		const id = await draft(user, subject);
+		await as(user, () => m.campaigns.sendCampaign(id, {}));
+		await runJobs();
+		const campaign = await loadCampaign(user, id);
+		assert.deepEqual([campaign.status, campaign.pauseCode], ["paused", "provider_hold"]);
+		return id;
+	}
+
+	test("once PostShiba lets the domain send again, what its hold paused goes on by itself and its owner hears of it, never what they paused", async () => {
+		const user = await customer("ps-lifted@example.com", "ps-lifted");
+		await importContacts(user, ["first-lifted@example.org", "second-lifted@example.org"]);
+		const mine = await draft(user, "Mine");
+		await as(user, () => m.campaigns.sendCampaign(mine, {}));
+		await as(user, () => m.campaigns.pauseCampaign(mine));
+		const held = await holdSend(user);
+		assert.ok(!(await checkResumed()).includes(held), "nothing goes on while the domain is suspended");
+		assert.equal((await loadCampaign(user, held)).pauseCode, "provider_hold");
+
+		Object.assign(sendingDomain(user), { suspended: false, suspended_reason: null });
+		const emailsBefore = platformEmails.length;
+		assert.ok((await checkResumed()).includes(held));
+		const resumed = await loadCampaign(user, held);
+		assert.deepEqual([resumed.status, resumed.pauseCode ?? null], ["sending", null]);
+		const paused = await loadCampaign(user, mine);
+		assert.deepEqual([paused.status, paused.pauseCode ?? null], ["paused", null], "its owner's pause is theirs to lift");
+		await runJobs();
+		assert.equal((await loadCampaign(user, held)).status, "sent", "the rest went out");
+
+		const toOwner = platformEmails.slice(emailsBefore).filter(({ to }) => to.includes("ps-lifted@example.com"));
+		assert.deepEqual(toOwner.map(({ subject }) => subject), ["[MailCheap] Sending from ps-lifted.dev is ready again"]);
+		assert.match(toOwner[0].text, /Thanks for your patience: the review is done, and “Held” goes on where it paused\./);
+		const { notifications } = await as(user, () => m.notifications.getNotifications());
+		const notification = notifications.find(({ kind }) => kind === "sending-resumed");
+		assert.deepEqual([notification.tone, notification.path], ["success", `/campaigns/${held}`]);
+
+		// The hold back within the day: it waits for the next day, so a hold that keeps coming back can't loop.
+		await m.Campaign.updateOne({ accountId: user.accountId, _id: held }, { $set: { status: "paused", pauseCode: "provider_hold" } });
+		assert.ok(!(await checkResumed()).includes(held), "once a day at most");
+		await m.Campaign.updateOne({ accountId: user.accountId, _id: held }, { $set: { providerResumedAt: new Date(Date.now() - 25 * 60 * 60 * 1000) } });
+		assert.ok((await checkResumed()).includes(held), "the next day it goes on again");
+	});
+
+	test("a held send that can't go on once the hold lifts keeps saying why on its page, and its owner hears what to do", async () => {
+		const user = await customer("ps-cant-resume@example.com", "ps-cant-resume");
+		await importContacts(user, ["first-cant@example.org", "second-cant@example.org"]);
+		const held = await holdSend(user);
+		await m.Account.updateOne({ _id: user.accountId }, { $set: { "limitOverrides.emailsPerMonth": 1 } });
+		Object.assign(sendingDomain(user), { suspended: false, suspended_reason: null });
+		const emailsBefore = platformEmails.length;
+		assert.ok(!(await checkResumed()).includes(held));
+		const campaign = await loadCampaign(user, held);
+		assert.deepEqual(
+			[campaign.status, campaign.pauseCode, campaign.pauseReason],
+			["paused", "plan_limit_emails", "this month's emails are used up"],
+			"the plan's own pause, whose notice offers the upgrade"
+		);
+		const toOwner = platformEmails.slice(emailsBefore).filter(({ to }) => to.includes("ps-cant-resume@example.com"));
+		assert.deepEqual(toOwner.map(({ subject }) => subject), ["[MailCheap] Campaign still paused"]);
+		assert.match(
+			toOwner[0].text,
+			/Sending from ps-cant-resume\.dev is ready again, but “Held” can't go on yet: this month's emails are used up\. Upgrade your plan to send the rest now, or resume it from its page once your emails reset/
+		);
+		const { notifications } = await as(user, () => m.notifications.getNotifications());
+		const notification = notifications.find(({ kind }) => kind === "send-not-resumed");
+		assert.deepEqual([notification.tone, notification.path], ["urgent", `/campaigns/${held}`]);
+	});
+
+	test("a held send waits while its tenant is suspended or held, the team can't send or its account is blocked", async () => {
+		const user = await customer("ps-waits@example.com", "ps-waits");
+		await importContacts(user, ["first-waits@example.org"]);
+		const held = await holdSend(user);
+		Object.assign(sendingDomain(user), { suspended: false, suspended_reason: null });
+		const tenant = fake.state.tenants.get(user.account.postshiba.tenantId);
+		const setAccount = (status) => m.Account.updateOne({ _id: user.accountId }, { $set: { status } });
+		const cases = [
+			["its tenant suspended", () => (tenant.suspended = true), () => (tenant.suspended = false)],
+			["its tenant held", () => (tenant.held = true), () => (tenant.held = false)],
+			["the team suspended", () => (fake.state.team.suspended = true), () => (fake.state.team.suspended = false)],
+			["the team not approved", () => (fake.state.team.kyc_status = "pending"), () => (fake.state.team.kyc_status = "approved")],
+			["its account blocked", () => setAccount("paused"), () => setAccount("active")],
+		];
+		for (const [what, set, reset] of cases) {
+			await set();
+			try {
+				assert.ok(!(await checkResumed()).includes(held), what);
+				assert.equal((await loadCampaign(user, held)).pauseCode, "provider_hold", what);
+			} finally {
+				await reset();
+			}
+		}
+		assert.ok((await checkResumed()).includes(held), "then it goes on");
 	});
 });

@@ -1,27 +1,31 @@
 import Link from "next/link";
 import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
-import { ArrowUpRight } from "lucide-react";
 import AvatarNewsletter from "@/components/AvatarNewsletter";
 import BadgeStatus from "@/components/BadgeStatus";
 import CampaignReport from "@/components/CampaignReport";
 import CardContentReview from "@/components/CardContentReview";
+import CardSendingHoldAdmin from "@/components/CardSendingHoldAdmin";
+import LinkWebsite from "@/components/LinkWebsite";
 import TextEmpty from "@/components/TextEmpty";
 import { describeBlocker, getAccountStatus, getSendingStatus, isBlocked } from "@/lib/account-state";
 import { getCampaignForAdmin } from "@/lib/admin-stats";
 import { getArchiveUrls } from "@/lib/archive-hosts";
 import { requireAdmin } from "@/lib/auth";
+import { findCampaignAuthor } from "@/lib/authors";
 import { findCampaignLinks } from "@/lib/campaign-links";
 import { getCampaignActivity, getCampaignComparison } from "@/lib/campaign-report";
 import { isCloud } from "@/lib/config";
 import { REVIEW_PAUSE_CODE } from "@/lib/content-review-codes";
+import { ACCOUNT_HOLD_PAUSE_CODE, SEND_HOLD_PAUSE_CODE } from "@/lib/sending-check-codes";
 import { toPreviewHtml } from "@/lib/email-preview";
-import { formatDate, formatDateTime, formatNumber, formatRelative } from "@/lib/format";
+import { formatDateTime, formatNumber, formatRelative } from "@/lib/format";
 import { getAccountPlan, isOnFreePlan } from "@/lib/plans";
 import { getPostalAddress } from "@/lib/postal-address";
 import { describePublishTo, isOnWebsite, sendsEmail } from "@/lib/publish-to";
 import { renderEmail } from "@/lib/render-email";
-import { getWarmup } from "@/lib/send-spread";
+import { withAllSections } from "@/lib/sections";
+import { getGmailWait } from "@/lib/sender-warmup";
 import { serialize } from "@/lib/serialize";
 import { siteExtensions } from "@/lib/site-extensions";
 import { TIME_ZONE_COOKIE, resolveTimeZone } from "@/lib/time-zone";
@@ -42,20 +46,27 @@ export default async function AdminCampaignPage({ params }) {
 
 	const { campaign } = found;
 	const newsletter = { ...found.newsletter, postalAddress: getPostalAddress(found.newsletter, siteExtensions.defaultPostalAddress) };
-	const [{ providers, timeline }, comparison, links, cookieStore] = await Promise.all([
+	const isSendHeld = campaign.status === "paused" && campaign.pauseCode === SEND_HOLD_PAUSE_CODE;
+	const isAccountHeld = Boolean(found.account.sendingHold?.at);
+	const [{ providers, timeline }, comparison, links, cookieStore, author, gmailWait] = await Promise.all([
 		getCampaignActivity(campaign),
 		getCampaignComparison(campaign),
 		findCampaignLinks(campaign),
 		cookies(),
+		findCampaignAuthor(campaign),
+		isSendHeld || isAccountHeld ? getGmailWait(found.account, found.newsletter.sendingDomain) : null,
 	]);
 	const timeZone = resolveTimeZone(cookieStore.get(TIME_ZONE_COOKIE)?.value);
+	// Every section, whoever and wherever it's for: the content as its author wrote it, and the name the check read,
+	// shown or not.
 	const { html } = renderEmail({
 		format: campaign.format,
 		markdown: campaign.markdown,
-		html: campaign.html,
+		html: campaign.format === "rich" ? withAllSections(campaign.html) : campaign.html,
 		subject: campaign.subject,
 		previewText: campaign.previewText,
 		newsletter,
+		author: author && { name: author.name, imageUrl: author.imageUrl || null },
 	});
 
 	return (
@@ -73,6 +84,17 @@ export default async function AdminCampaignPage({ params }) {
 			>
 				<ListDetails {...found} newsletter={newsletter} timeZone={timeZone} />
 			</CampaignReport>
+			{isSendHeld && <CardSendingHoldAdmin kind="send" id={String(campaign._id)} reason={campaign.sendCheck?.holdReason ?? null} gmailWait={gmailWait} />}
+			{isAccountHeld && (
+				<CardSendingHoldAdmin
+					kind="account"
+					id={String(found.account._id)}
+					campaignId={campaign.status === "paused" && campaign.pauseCode === ACCOUNT_HOLD_PAUSE_CODE ? String(campaign._id) : null}
+					reason={found.account.sendingHold.reason ?? null}
+					at={serialize(found.account.sendingHold.at)}
+					gmailWait={gmailWait}
+				/>
+			)}
 			{campaign.review ? (
 				<CardContentReview
 					campaignId={String(campaign._id)}
@@ -148,19 +170,7 @@ function ListDetails({ campaign, account, ownerEmail, newsletter, segmentName, a
 		{ label: "Dates", value: dates.map(([label, at]) => `${label} ${formatDateTime(at, timeZone)}`).join(" · ") },
 		{
 			label: "Website",
-			value: websiteUrl ? (
-				<a
-					href={websiteUrl}
-					target="_blank"
-					rel="noopener noreferrer"
-					className="inline-flex max-w-full items-center gap-1 underline decoration-foreground/30 underline-offset-4"
-				>
-					<span className="truncate">{websiteUrl}</span>
-					<ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
-				</a>
-			) : (
-				<span className="text-muted-foreground">Not on the website</span>
-			),
+			value: websiteUrl ? <LinkWebsite href={websiteUrl} /> : <span className="text-muted-foreground">Not on the website</span>,
 		},
 		{ label: "Via", value: SOURCES[campaign.source] ?? campaign.source },
 		{ label: "Preview text", value: campaign.previewText || <TextEmpty /> },
@@ -199,10 +209,9 @@ function describePlan(account) {
 	return `${plan.name} · ${account.interval === "year" ? "yearly" : "monthly"}`;
 }
 
-// A blocked account first, then a warm-up; nothing for an account that sends normally.
+// A blocked account first; nothing for an account that sends normally.
 function getAccountNote(account) {
 	if (isBlocked(account)) return `Blocked by ${describeBlocker(account.pausedBy)}${account.pauseReason ? `: ${account.pauseReason}` : ""}`;
-	if (getWarmup(account)) return account.spreadUntil ? `Warming up until ${formatDate(account.spreadUntil)}` : "Warms up from its first campaign";
 	const sending = getSendingStatus(account);
 	return sending.tone === "green" ? null : sending.label;
 }

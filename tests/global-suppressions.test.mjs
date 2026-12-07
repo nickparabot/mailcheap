@@ -6,7 +6,7 @@ import { getDeliveryEmail } from "../lib/email-aliases.js";
 import { getEventPlan } from "../lib/email-event-rules.js";
 import { normalizePostshibaEvent } from "../lib/email-provider/postshiba-events.js";
 import { getSesEventPlan } from "../lib/ses-event-mapping.js";
-import { activate, anonymous, as, callApi, catchNotFound, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
+import { activate, addAuthor, anonymous, as, callApi, catchNotFound, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
 import { POSTSHIBA } from "./helpers/postshiba.mjs";
 import { runWithRequest } from "./stubs/next-headers.mjs";
 import { flushAfter } from "./stubs/next-server.mjs";
@@ -49,7 +49,7 @@ test("PostShiba's Invalid Address hard bounces and spam traps are listed; soft b
 	]) {
 		assert.equal(listing(fields), null, why);
 	}
-	assert.deepEqual(listing({ type: "bounce", status: "5.7.1", reason: "550 5.7.1 spamtrap hit", bounce_classification: "Reputation" }), {
+	assert.deepEqual(listing({ type: "bounce", status: "5.7.1", reason: "550 5.7.1 spamtrap hit, reported by Cloudmark", bounce_classification: "Reputation" }), {
 		emails: ["reader@example.org"],
 		reason: "trap",
 		detail: "bounce/5.7.1",
@@ -109,6 +109,7 @@ describe("the never-email list", () => {
 			catchRedirect(m.newsletters.saveNewsletter(null, form({ name: `${user.slug} news`, slug: user.slug, postalAddress: "1 Main St, Paris", archiveEnabled: "on" })))
 		);
 		user.newsletterId = url.split("/").at(-1);
+		await addAuthor(user);
 		user.key = (await as(user, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })))).key;
 		user.tenantSlug = `mc-${user.accountId}`;
 		await m.Account.updateOne({ _id: user.accountId }, { $set: { postshiba: { tenantId: `Tn-${user.slug}`, tenantSlug: user.tenantSlug, tenantStatus: "active" } } });
@@ -249,10 +250,13 @@ describe("the never-email list", () => {
 
 		for (const email of ["dead@example.org", "Jane.Doe+Hi@GoogleMail.com"]) {
 			const viaApi = await addByApi(bob, email);
-			assert.deepEqual([viaApi.status, viaApi.body.error], [400, { code: "validation_failed", message: UNDELIVERABLE }], email);
+			assert.deepEqual([viaApi.status, viaApi.body.error], [400, { code: "validation_failed", message: UNDELIVERABLE, reason: "address_rejected" }], email);
 		}
 		const viaMcp = await addByMcp(bob, "dead@example.org");
-		assert.deepEqual([viaMcp.isError, JSON.parse(viaMcp.content[0].text).error.message], [true, UNDELIVERABLE]);
+		assert.deepEqual(
+			[viaMcp.isError, JSON.parse(viaMcp.content[0].text).error],
+			[true, { code: "validation_failed", message: UNDELIVERABLE, reason: "address_rejected" }]
+		);
 		assert.deepEqual(await addByHand(bob, "dead@example.org"), { error: UNDELIVERABLE });
 		assert.deepEqual(await addOnArchive(bob, "dead@example.org"), { error: UNDELIVERABLE });
 		assert.equal((await addByApi(bob, "janedoe+hi@gmail.com")).status, 201);
@@ -306,7 +310,9 @@ describe("the never-email list", () => {
 		const trapped = await customer("never-trapped@example.com");
 		const alice = await customer("never-expiry@example.com");
 		const bob = await customer("never-expiry-bob@example.com");
-		await post(hardBounce(trapped, await sentMessage(trapped, "trap@example.org"), { status: "5.7.1", reason: "550 5.7.1 spamtrap hit", bounce_classification: "Reputation" }));
+		await post(
+			hardBounce(trapped, await sentMessage(trapped, "trap@example.org"), { status: "5.7.1", reason: "550 5.7.1 spamtrap hit, reported by Cloudmark", bounce_classification: "Reputation" })
+		);
 		assert.equal((await m.Account.findById(trapped.accountId).lean()).pausedBy, "trap", "the account is blocked as before");
 		await post(hardBounce(alice, await sentMessage(alice, "trap@example.org")), hardBounce(alice, await sentMessage(alice, "gone@example.org")));
 

@@ -2,11 +2,11 @@ import Link from "next/link";
 import BlockCode from "@/components/BlockCode";
 import HeaderDocs from "@/components/HeaderDocs";
 import LinkApp from "@/components/LinkApp";
-import { MAX_ACTIVE_API_KEYS } from "@/lib/actions/api-keys";
+import { MAX_ACTIVE_API_KEYS, MAX_MEMBER_API_KEYS } from "@/lib/actions/api-keys";
 import { SIGNUPS_PER_KEY, SIGNUPS_PER_VISITOR } from "@/lib/actions/contacts";
 import { SLUG_CHANGES } from "@/lib/newsletters";
 import { ACTIONS } from "@/lib/actions/registry";
-import { API_BASE_PATH, REQUESTS_PER_KEY } from "@/lib/api/rest";
+import { API_BASE_PATH, REQUESTS_PER_KEY, REQUESTS_PER_KEY_BURST } from "@/lib/api/rest";
 import { getAppUrl, isCloud } from "@/lib/config";
 import { getDocsPageMetadata } from "@/lib/docs/llms";
 import { formatNumber, formatWindow } from "@/lib/format";
@@ -43,6 +43,12 @@ export default function AuthenticationPage() {
 					. They start with <Code>mc_</Code> and are shown once: MailCheap only keeps
 					their hash, their first characters and when they were last used. The REST API and the MCP server take the same header. An
 					account has up to {MAX_ACTIVE_API_KEYS} active keys.
+				</p>
+				<p className="mt-3">
+					On a newsletter shared with you, the keys you create with it open in the dashboard work on that newsletter alone, with your
+					role on its team, up to {MAX_MEMBER_API_KEYS} of them. Endpoints your role doesn&apos;t run answer{" "}
+					<Code>403 forbidden</Code>, and its owner&apos;s other newsletters <Code>404 not_found</Code>. They stop once you&apos;re
+					off the team.
 				</p>
 				<BlockCode title="Header" className="mt-4" code="Authorization: Bearer mc_…" />
 			</Section>
@@ -98,9 +104,11 @@ export default function AuthenticationPage() {
 
 			<Section title="Rate limits" stagger={4}>
 				<p>
-					Each key gets {REQUESTS_PER_KEY.limit} requests {formatWindow(REQUESTS_PER_KEY.window)} across REST and MCP. Some actions have
-					their own limit, for each key and for the account: its keys, connected apps and dashboard share the account&apos;s, so more keys
-					don&apos;t raise it. Over a limit the answer is <Code>429 rate_limited</Code>; wait and retry.
+					Each key gets {REQUESTS_PER_KEY.limit} requests {formatWindow(REQUESTS_PER_KEY.window)} across REST and MCP, and at most{" "}
+					{REQUESTS_PER_KEY_BURST.limit} in {formatWindow(REQUESTS_PER_KEY_BURST.window)}. Some actions have their own limit, for each key
+					and for the account: its keys, connected apps and dashboard share the account&apos;s, so more keys don&apos;t raise it. Over a
+					limit the answer is <Code>429 rate_limited</Code> with <Code>Retry-After</Code> and <Code>X-RateLimit-*</Code> headers; wait and
+					retry.
 				</p>
 				<div className="mt-4 overflow-hidden rounded-xl shadow-border">
 					<table className="w-full text-left text-sm">

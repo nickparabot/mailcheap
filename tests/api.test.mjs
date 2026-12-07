@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import sharp from "sharp";
 import { getConfirmationContent } from "../lib/confirmation-content.js";
-import { activate, as, callApi, catchRedirect, form, jsonRequest, signIn, startTestApp, withEnv } from "./helpers/app.mjs";
+import { MAX_TAG_LENGTH } from "../lib/contact-fields.js";
+import { toDraftEmail } from "../lib/newsletter-emails.js";
+import { activate, addAuthor, as, callApi, catchRedirect, form, jsonRequest, mockService, signIn, startTestApp, withEnv } from "./helpers/app.mjs";
 import { flushAfter } from "./stubs/next-server.mjs";
 import { published } from "./stubs/qstash.mjs";
 import { remoteImages } from "./stubs/remote-image.mjs";
@@ -37,7 +40,7 @@ async function api(key, method, path, body) {
 function assertError(response, status, code) {
 	assert.equal(response.status, status, JSON.stringify(response.body));
 	assert.deepEqual(Object.keys(response.body), ["error"]);
-	assert.deepEqual(Object.keys(response.body.error).sort(), ["code", "message"]);
+	assert.deepEqual(Object.keys(response.body.error).sort(), code === "validation_failed" ? ["code", "message", "reason"] : ["code", "message"]);
 	assert.equal(response.body.error.code, code, response.body.error.message);
 	return response.body.error.message;
 }
@@ -61,6 +64,7 @@ async function customer(email, { limits, postalAddress = "1 Main St, Paris" } = 
 		catchRedirect(m.newsletters.saveNewsletter(null, form({ name: `${user.slug} news`, slug: user.slug, postalAddress })))
 	);
 	user.newsletterId = url.split("/").at(-1);
+	await addAuthor(user);
 	user.key = await createKey(user, "full");
 	user.signupsKey = await createKey(user, "signups");
 	return user;
@@ -79,8 +83,9 @@ async function draft(user, fields = {}) {
 	return response.body.id;
 }
 
-// The settings form with confirmed opt-in on, as a browser sends it: a textarea's line breaks become CRLF.
+// The settings form with confirmed opt-in on, as the confirmation email's editor sends it.
 function saveSettingsForm(user, { description = "", confirmation }) {
+	const { subject, previewText, format, content } = toDraftEmail(confirmation);
 	const fields = {
 		id: user.newsletterId,
 		name: `${user.slug} news`,
@@ -88,9 +93,10 @@ function saveSettingsForm(user, { description = "", confirmation }) {
 		postalAddress: "1 Main St, Paris",
 		description,
 		requireConfirmation: "on",
-		confirmationSubject: confirmation.subject,
-		confirmationPreviewText: confirmation.previewText,
-		confirmationMarkdown: confirmation.markdown.replaceAll("\n", "\r\n"),
+		confirmationSubject: subject,
+		confirmationPreviewText: previewText,
+		confirmationFormat: format,
+		confirmationContent: content,
 	};
 	return as(user, () => m.newsletters.saveNewsletter(null, form(fields)));
 }
@@ -102,6 +108,7 @@ before(async () => {
 		reference: await import("../lib/docs/reference.js"),
 		newsletters: await import("../app/(app)/newsletters/actions.js"),
 		apiKeys: await import("../app/(app)/api-keys/actions.js"),
+		campaigns: await import("../app/(app)/campaigns/actions.js"),
 		contacts: await import("../app/(app)/contacts/actions.js"),
 		exportRoute: await import("../app/api/v1/contacts/export.csv/route.js"),
 		sendBatchRoute: await import("../app/api/jobs/send-batch/route.js"),
@@ -258,6 +265,26 @@ describe("errors", () => {
 		}
 	});
 
+	test("add_contact's validation_failed says whether the address was refused or the request is wrong", async () => {
+		const user = await customer("reasons@example.com");
+		const add = async (body) => {
+			const response = await api(user.key, "POST", "/contacts", body);
+			assertError(response, 400, "validation_failed");
+			return response.body.error;
+		};
+		for (const [email, message] of [
+			["jane..doe@example.org", "email is invalid"],
+			["jane@gmial.com", "Did you mean jane@gmail.com?"],
+			["spamtrap@example.org", "This address can't be added"],
+		]) {
+			assert.deepEqual(await add({ email }), { code: "validation_failed", message, reason: "address_rejected" }, email);
+		}
+		assert.deepEqual(await add({ email: " " }), { code: "validation_failed", message: "email is required", reason: "invalid_request" });
+		assert.equal((await add({})).reason, "invalid_request", "no email at all");
+		assert.equal((await add({ email: "jo@example.org", fields: { colour: "red" } })).reason, "invalid_request", "a field the account doesn't have");
+		assert.equal((await api(user.key, "POST", "/contacts", { email: "jo@example.org" })).status, 201);
+	});
+
 	test("missing things are not_found; a state that doesn't allow it is conflict", async () => {
 		const user = await customer("states@example.com");
 		assertError(await api(user.key, "GET", "/campaigns/000000000000000000000000"), 404, "not_found");
@@ -285,6 +312,76 @@ describe("errors", () => {
 		assert.equal(assertError(viaOtherKey, 429, "rate_limited"), "Too many create_api_key calls on this account, try again later");
 		const stranger = await customer("other-limits@example.com");
 		assert.equal((await api(stranger.key, "POST", "/api-keys", { name: "Theirs", level: "signups" })).status, 201, "another account counts on its own");
+	});
+
+	test("each key's requests are burst-limited before the database is asked", async () => {
+		assert.deepEqual(
+			[m.rest.REQUESTS_PER_KEY, m.rest.REQUESTS_PER_KEY_BURST, m.rest.REQUESTS_PER_IP],
+			[
+				{ name: "api-requests", limit: 120, window: "1 m" },
+				{ name: "api-requests-burst", limit: 10, window: "1 s" },
+				{ name: "api-requests-ip", limit: 120, window: "1 m" },
+			]
+		);
+		const previous = {
+			rate: process.env.MAILCHEAP_API_RATE_LIMIT,
+			burst: process.env.MAILCHEAP_API_BURST_LIMIT,
+			ip: process.env.MAILCHEAP_API_IP_LIMIT,
+		};
+		process.env.MAILCHEAP_API_RATE_LIMIT = "120";
+		process.env.MAILCHEAP_API_BURST_LIMIT = "10";
+		process.env.MAILCHEAP_API_IP_LIMIT = "10000";
+		try {
+			// A made-up key still matches the bearer shape: after the burst, further calls are refused without auth.
+			const key = `mc_${"A".repeat(43)}`;
+			const responses = [];
+			for (let index = 0; index < 12; index += 1) responses.push(await api(key, "GET", "/campaigns"));
+			assert.deepEqual(
+				responses.map(({ status }) => status),
+				[...Array(10).fill(401), 429, 429]
+			);
+			const limited = responses[10];
+			assert.equal(assertError(limited, 429, "rate_limited"), "Too many requests, retry shortly");
+			assert.equal(limited.headers.get("retry-after"), "1");
+			assert.equal(limited.headers.get("x-ratelimit-limit"), "10");
+			assert.equal(limited.headers.get("x-ratelimit-remaining"), "0");
+			assert.match(limited.headers.get("x-ratelimit-reset") ?? "", /^\d+$/);
+		} finally {
+			process.env.MAILCHEAP_API_RATE_LIMIT = previous.rate;
+			process.env.MAILCHEAP_API_BURST_LIMIT = previous.burst;
+			process.env.MAILCHEAP_API_IP_LIMIT = previous.ip;
+		}
+	});
+
+	test("rotating forged keys from one address are limited before the database is asked", async () => {
+		const previous = {
+			rate: process.env.MAILCHEAP_API_RATE_LIMIT,
+			burst: process.env.MAILCHEAP_API_BURST_LIMIT,
+			ip: process.env.MAILCHEAP_API_IP_LIMIT,
+		};
+		process.env.MAILCHEAP_API_RATE_LIMIT = "10000";
+		process.env.MAILCHEAP_API_BURST_LIMIT = "10000";
+		process.env.MAILCHEAP_API_IP_LIMIT = "5";
+		try {
+			const ip = "203.0.113.77";
+			const responses = [];
+			for (let index = 0; index < 6; index += 1) {
+				const key = `mc_${String(index).padStart(43, "B")}`;
+				responses.push(await callApi("GET", "/api/v1/campaigns", { key, headers: { "x-forwarded-for": ip } }));
+			}
+			assert.deepEqual(
+				responses.map(({ status }) => status),
+				[401, 401, 401, 401, 401, 429]
+			);
+			const limited = responses[5];
+			assert.equal(assertError(limited, 429, "rate_limited"), "Too many requests, retry shortly");
+			assert.equal(limited.headers.get("x-ratelimit-limit"), "5");
+			assert.equal(limited.headers.get("x-ratelimit-remaining"), "0");
+		} finally {
+			process.env.MAILCHEAP_API_RATE_LIMIT = previous.rate;
+			process.env.MAILCHEAP_API_BURST_LIMIT = previous.burst;
+			process.env.MAILCHEAP_API_IP_LIMIT = previous.ip;
+		}
 	});
 
 	test("an account without an active plan only reaches billing", async () => {
@@ -365,6 +462,47 @@ describe("sending through the API", () => {
 		assert.equal(sesEmails.at(-1).to, "schedule-api@example.com");
 		assert.match(sesEmails.at(-1).subject, /^\[Test\] /);
 	});
+
+	test("scheduling in a time zone: a time without an offset is on its clock, and the campaign and its newsletter keep the time zone", async () => {
+		const user = await customer("schedule-zone-api@example.com");
+		await importReaders(user, 1);
+		const id = await draft(user);
+		const day = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+		const onClock = (at, timeZone) =>
+			new Intl.DateTimeFormat("en-CA", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(at));
+		const newsletterZone = async () => (await api(user.key, "GET", `/newsletters/${user.newsletterId}`)).body.timeZone;
+		assert.equal(await newsletterZone(), null);
+
+		const chicago = await api(user.key, "POST", `/campaigns/${id}/schedule`, { scheduledAt: `${day}T09:00`, timeZone: "America/Chicago" });
+		assert.equal(chicago.status, 200);
+		assert.deepEqual([onClock(chicago.body.scheduledAt, "America/Chicago"), chicago.body.timeZone], [`${day}, 09:00`, "America/Chicago"]);
+		assert.equal(await newsletterZone(), "America/Chicago", "its next schedule starts there");
+
+		const exact = new Date(`${day}T15:00:00Z`).toISOString();
+		const paris = await api(user.key, "POST", `/campaigns/${id}/schedule`, { scheduledAt: exact, timeZone: "Europe/Paris" });
+		assert.deepEqual([paris.body.scheduledAt, paris.body.timeZone], [exact, "Europe/Paris"], "an offset is that moment, the time zone how it shows");
+		assert.equal(await newsletterZone(), "Europe/Paris");
+
+		const utc = await api(user.key, "POST", `/campaigns/${id}/schedule`, { scheduledAt: `${day}T09:00` });
+		assert.deepEqual([utc.body.scheduledAt, utc.body.timeZone], [`${day}T09:00:00.000Z`, null], "UTC without a time zone, whatever the server's");
+		assert.equal(await newsletterZone(), "Europe/Paris", "only a time zone given changes the newsletter's");
+
+		for (const timeZone of ["Mars/Olympus", "-06:00", ""]) {
+			const message = assertError(await api(user.key, "POST", `/campaigns/${id}/schedule`, { scheduledAt: `${day}T09:00`, timeZone }), 400, "validation_failed");
+			assert.match(message, /IANA name, like America\/Chicago/, timeZone);
+		}
+		assertError(await api(user.key, "POST", `/campaigns/${id}/schedule`, { scheduledAt: `${day}T24:00`, timeZone: "America/Chicago" }), 400, "validation_failed");
+		const kept = (await api(user.key, "GET", `/campaigns/${id}`)).body;
+		assert.deepEqual([kept.status, kept.scheduledAt, kept.timeZone], ["scheduled", `${day}T09:00:00.000Z`, null], "a refused schedule changes nothing");
+
+		// The send step sends the time it picked and its time zone, which the campaign list shows it in.
+		const at = new Date(`${day}T16:00:00Z`).toISOString();
+		assert.deepEqual(await as(user, () => m.campaigns.scheduleCampaign(id, { scheduledAt: at, timeZone: "America/Denver" })), { ok: true });
+		const stored = await m.Campaign.findOne({ accountId: user.accountId, _id: id }).lean();
+		assert.deepEqual([stored.scheduledAt.toISOString(), stored.timeZone], [at, "America/Denver"]);
+		assert.equal((await m.Newsletter.findOne({ accountId: user.accountId, _id: user.newsletterId }).lean()).timeZone, "America/Denver");
+		assert.equal((await api(user.key, "GET", "/campaigns")).body.campaigns.find((campaign) => campaign.id === id).timeZone, "America/Denver");
+	});
 });
 
 describe("contacts", () => {
@@ -415,6 +553,42 @@ describe("contacts", () => {
 		const forged = new URL(exported.body.url);
 		forged.searchParams.set("token", `${forged.searchParams.get("token").slice(0, -2)}xx`);
 		assert.equal((await m.exportRoute.GET(new Request(forged))).status, 401);
+	});
+
+	test("a search finds any part of the address, where * stands for any characters, and the counts, the export and tags follow it", async () => {
+		const user = await customer("contacts-search@example.com");
+		const contact = (email, subscribedAt, status = "active") => ({
+			accountId: user.accountId,
+			newsletterId: user.newsletterId,
+			email,
+			status,
+			subscribedAt: new Date(subscribedAt),
+		});
+		await m.Contact.insertMany([
+			contact("jane@example.com", "2026-01-04"),
+			contact("mary-jane@example.org", "2026-01-03"),
+			contact("sam@example.org", "2026-01-02", "unsubscribed"),
+			contact("joe@example.net", "2026-01-01"),
+		]);
+		const search = async (text) => (await api(user.key, "GET", `/contacts?search=${encodeURIComponent(text)}`)).body;
+		const emails = async (text) => (await search(text)).contacts.map(({ email }) => email);
+
+		assert.deepEqual(await emails("@example.org"), ["mary-jane@example.org", "sam@example.org"], "everyone at a domain");
+		assert.deepEqual(await emails("*@Example.org"), ["mary-jane@example.org", "sam@example.org"]);
+		assert.deepEqual(await emails("jane"), ["jane@example.com", "mary-jane@example.org"], "anywhere in the address");
+		assert.deepEqual(await emails("jane*.org"), ["mary-jane@example.org"]);
+		assert.deepEqual(await emails("org*jane"), [], "in order");
+		assert.deepEqual(await emails("*"), ["jane@example.com", "mary-jane@example.org", "sam@example.org", "joe@example.net"]);
+		const { counts } = await search("*@example.org");
+		assert.deepEqual([counts.active, counts.unsubscribed], [1, 1]);
+
+		assert.equal((await api(user.key, "GET", `/contacts/export?search=${encodeURIComponent("*@example.org")}`)).body.count, 2);
+		const tagged = await api(user.key, "POST", "/contacts/tag", {
+			newsletter: user.newsletterId,
+			filter: { search: "*@example.org", status: "active" },
+			tags: ["org"],
+		});
+		assert.deepEqual(tagged.body, { matched: 1, changed: 1, remaining: 0 });
 	});
 
 	test("signups from a site send the welcome email and answer browsers", async () => {
@@ -485,6 +659,43 @@ describe("contacts", () => {
 		);
 	});
 
+	test("the dashboard's Add contact saves a first name and tags on a new contact, and leaves one already on the list as it is", async () => {
+		const user = await customer("signups-details@example.com");
+		const add = (email, { firstName, tags = [] } = {}) => {
+			const data = form({ newsletterId: user.newsletterId, email, consent: "on", ...(firstName !== undefined && { firstName }) });
+			for (const tag of tags) data.append("tags", tag);
+			return as(user, () => m.contacts.addContact(null, data));
+		};
+		const read = async (email) => {
+			const { firstName, tags, source } = (await api(user.key, "GET", `/contacts/${encodeURIComponent(email)}`)).body;
+			return { firstName, tags, source };
+		};
+
+		assert.deepEqual(await add("jane@example.org", { firstName: " Jane ", tags: ["VIP", "podcast"] }), { email: "jane@example.org", status: "active" });
+		assert.deepEqual(await read("jane@example.org"), { firstName: "Jane", tags: ["vip", "podcast"], source: "dashboard" });
+		assert.deepEqual(await add("sam@example.org", { firstName: "  " }), { email: "sam@example.org", status: "active" });
+		assert.deepEqual(await read("sam@example.org"), { firstName: null, tags: [], source: "dashboard" }, "both are optional");
+
+		assert.deepEqual(await add("jane@example.org", { firstName: "Janet", tags: ["customer"] }), { error: "jane@example.org is already a contact" });
+		assert.deepEqual(await add("sam@example.org", { firstName: "Sam", tags: ["customer"] }), { error: "sam@example.org is already a contact" });
+		assert.deepEqual(await read("jane@example.org"), { firstName: "Jane", tags: ["vip", "podcast"], source: "dashboard" }, "as the dashboard says");
+		assert.deepEqual(await read("sam@example.org"), { firstName: null, tags: [], source: "dashboard" }, "what's missing too");
+
+		const long = "x".repeat(MAX_TAG_LENGTH + 1);
+		assert.deepEqual(await add("long@example.org", { tags: [long] }), { error: `tags.0: ${MAX_TAG_LENGTH} characters at most, without commas` });
+		assert.deepEqual(await add("long@example.org", { tags: [","] }), { error: `tags: "," isn't a tag (${MAX_TAG_LENGTH} characters at most, without commas)` });
+		const refused = await api(user.signupsKey, "POST", "/contacts", { email: "long@example.org", tags: [long] });
+		assert.equal(assertError(refused, 400, "validation_failed"), `tags.0: ${MAX_TAG_LENGTH} characters at most, without commas`, "the API says the same");
+		assert.equal(await m.Contact.countDocuments({ accountId: user.accountId, email: "long@example.org" }), 0);
+		const longest = "x".repeat(MAX_TAG_LENGTH);
+		assert.equal((await api(user.signupsKey, "POST", "/contacts", { email: "longest@example.org", tags: [longest] })).status, 201);
+		assert.deepEqual((await read("longest@example.org")).tags, [longest]);
+
+		const signup = await api(user.signupsKey, "POST", "/contacts", { email: "sam@example.org", firstName: "Sam", tags: ["customer"] });
+		assert.deepEqual([signup.status, signup.body.created], [200, false]);
+		assert.deepEqual(await read("sam@example.org"), { firstName: "Sam", tags: ["customer"], source: "dashboard" }, "a signup still fills in what's missing");
+	});
+
 	test("the empty contacts page's request adds a contact once YOUR_API_KEY is a key", async () => {
 		const user = await customer("curl-api@example.com");
 		const curl = m.reference.getAddContactCurl("http://localhost:3000", user.slug);
@@ -508,7 +719,15 @@ describe("newsletters and images", () => {
 		const user = await customer("settings-api@example.com");
 		await api(user.key, "PATCH", `/newsletters/${user.slug}`, { welcome: { enabled: true, subject: "Hi", markdown: "Hello." } });
 		const updated = await api(user.key, "PATCH", `/newsletters/${user.newsletterId}`, { welcome: { subject: "Hello there" }, replyTo: "Me@Example.org" });
-		assert.deepEqual(updated.body.welcome, { enabled: true, subject: "Hello there", previewText: "", markdown: "Hello.", paused: false, review: null });
+		assert.deepEqual(updated.body.welcome, {
+			enabled: true,
+			subject: "Hello there",
+			previewText: "",
+			format: "markdown",
+			content: "Hello.",
+			paused: false,
+			review: null,
+		});
 		assert.equal(updated.body.replyTo, "me@example.org");
 		assert.equal(updated.body.postalAddress, "1 Main St, Paris");
 		assert.equal(updated.body.fromEmail, `hello@${user.slug}.mailcheapmail.com`);
@@ -518,18 +737,22 @@ describe("newsletters and images", () => {
 		assert.equal(fourth, "An account has up to 3 newsletters");
 	});
 
-	test("a new newsletter starts with list cleanup on and the default numbers, unless it says false", async () => {
+	test("a new newsletter starts with list cleanup on and the default numbers, always on MailCheap Cloud, off on a server when it says false", async () => {
 		const user = await customer("cleanup-new@example.com");
 		const totals = { waiting: 0, kept: 0, dormant: 0, noMailServer: 0, spamDomain: 0 };
-		const created = await api(user.key, "POST", "/newsletters", { name: "Cleaned up" });
+		const created = await api(user.key, "POST", "/newsletters", { name: "Cleaned up", cleanup: { enabled: false } });
 		assert.equal(created.status, 201);
 		assert.deepEqual(created.body.cleanup, { enabled: true, issues: 6, days: 180, ...totals });
-		const declined = await api(user.key, "POST", "/newsletters", { name: "Left as is", cleanup: { enabled: false } });
+		assert.equal((await m.Newsletter.findOne({ accountId: user.accountId, _id: created.body.id }).lean()).cleanup.enabled, true);
+		const declined = await withEnv({ MAILCHEAP_CLOUD: "", ALLOWED_EMAILS: "cleanup-new@example.com" }, () =>
+			api(user.key, "POST", "/newsletters", { name: "Left as is", cleanup: { enabled: false } })
+		);
 		assert.equal(declined.status, 201);
 		assert.deepEqual(declined.body.cleanup, { enabled: false, issues: 6, days: 180, ...totals });
+		assert.equal((await api(user.key, "GET", `/newsletters/${declined.body.id}`)).body.cleanup.enabled, true, "on once it's on MailCheap Cloud");
 	});
 
-	test("saved newsletters keep list cleanup off through reads and saves that leave it out", async () => {
+	test("saved newsletters keep list cleanup off on a server through reads and saves that leave it out", async () => {
 		const user = await customer("cleanup-saved@example.com");
 		const now = new Date();
 		await m.Newsletter.collection.insertOne({
@@ -540,11 +763,16 @@ describe("newsletters and images", () => {
 			createdAt: now,
 			updatedAt: now,
 		});
-		for (const id of [user.slug, "no-cleanup-field"]) {
-			assert.equal((await api(user.key, "GET", `/newsletters/${id}`)).body.cleanup.enabled, false, id);
-			const saved = await api(user.key, "PATCH", `/newsletters/${id}`, { cleanup: { days: 90 } });
-			assert.deepEqual([saved.body.cleanup.enabled, saved.body.cleanup.days], [false, 90], id);
-		}
+		await m.Newsletter.updateOne({ accountId: user.accountId, slug: user.slug }, { $set: { "cleanup.enabled": false } });
+		await withEnv({ MAILCHEAP_CLOUD: "", ALLOWED_EMAILS: "cleanup-saved@example.com" }, async () => {
+			for (const id of [user.slug, "no-cleanup-field"]) {
+				assert.equal((await api(user.key, "GET", `/newsletters/${id}`)).body.cleanup.enabled, false, id);
+				const saved = await api(user.key, "PATCH", `/newsletters/${id}`, { cleanup: { days: 90 } });
+				assert.deepEqual([saved.body.cleanup.enabled, saved.body.cleanup.days], [false, 90], id);
+			}
+		});
+		const saved = await api(user.key, "PATCH", "/newsletters/no-cleanup-field", { cleanup: { enabled: false, days: 120 } });
+		assert.deepEqual([saved.body.cleanup.enabled, saved.body.cleanup.days], [true, 120], "MailCheap Cloud keeps it on, with its numbers");
 	});
 
 	test("a confirmation email saved as the settings form filled it in stays the built-in one, which follows later changes", async () => {
@@ -553,7 +781,7 @@ describe("newsletters and images", () => {
 		const filledIn = getConfirmationContent({ name, description: "One idea a week." });
 		assert.equal((await saveSettingsForm(user, { description: "One idea a week.", confirmation: filledIn })).ok, true);
 		const stored = await m.Newsletter.findOne({ accountId: user.accountId }).lean();
-		assert.deepEqual(stored.confirmation, { subject: "", previewText: "", markdown: "" }, "no copy of the built-in one");
+		assert.deepEqual(stored.confirmation, { subject: "", previewText: "", format: "markdown", markdown: "", html: "" }, "no copy of the built-in one");
 		assert.equal((await api(user.key, "GET", `/newsletters/${user.slug}`)).body.confirmation.isCustom, false);
 
 		await api(user.key, "PATCH", `/newsletters/${user.slug}`, { description: "Two ideas a week." });
@@ -563,8 +791,12 @@ describe("newsletters and images", () => {
 		assert.equal(sesEmails.length - before, 1);
 		assert.ok(sesEmails.at(-1).text.includes(`You asked to get ${name}. Two ideas a week.`), "the confirmation email has the new description");
 
-		const { subject, previewText, markdown } = (await api(user.key, "GET", `/newsletters/${user.slug}`)).body.confirmation;
-		const renamed = await api(user.key, "PATCH", `/newsletters/${user.slug}`, { name: "Field notes", confirmation: { subject, previewText, markdown } });
+		const { subject, previewText, format, content } = (await api(user.key, "GET", `/newsletters/${user.slug}`)).body.confirmation;
+		assert.equal(format, "rich");
+		const renamed = await api(user.key, "PATCH", `/newsletters/${user.slug}`, {
+			name: "Field notes",
+			confirmation: { subject, previewText, format, content },
+		});
 		assert.equal(renamed.body.confirmation.isCustom, false, "read before the rename, it's still the built-in one");
 		assert.equal(renamed.body.confirmation.subject, "Confirm your subscription to Field notes");
 	});
@@ -572,18 +804,73 @@ describe("newsletters and images", () => {
 	test("an edited confirmation email is stored and kept; one stored before stays through saves that leave it out", async () => {
 		const user = await customer("own-confirmation@example.com");
 		const builtIn = getConfirmationContent({ name: `${user.slug} news` });
-		const edited = { ...builtIn, markdown: `${builtIn.markdown}\n\nP.S. Reply to say hi.` };
+		const edited = { ...builtIn, html: `${builtIn.html}<p>P.S. Reply to say hi.</p>` };
 		assert.equal((await saveSettingsForm(user, { confirmation: edited })).ok, true);
 		await api(user.key, "PATCH", `/newsletters/${user.slug}`, { description: "One idea a week." });
 		const { confirmation } = (await api(user.key, "GET", `/newsletters/${user.slug}`)).body;
 		assert.equal(confirmation.isCustom, true);
-		assert.ok(confirmation.markdown.endsWith("P.S. Reply to say hi."));
-		assert.ok(!confirmation.markdown.includes("One idea a week."), "the description doesn't change it");
+		assert.equal(confirmation.format, "rich");
+		assert.ok(confirmation.content.endsWith("<p>P.S. Reply to say hi.</p>"));
+		assert.ok(!confirmation.content.includes("One idea a week."), "the description doesn't change it");
 
-		const { subject, previewText, markdown } = getConfirmationContent({ name: `${user.slug} news`, description: "One idea a week." });
-		await m.Newsletter.updateOne({ accountId: user.accountId }, { $set: { confirmation: { subject, previewText, markdown } } });
+		// Written in Markdown before the editor.
+		const markdown = `Confirm to get ${user.slug} news.\n\n<a href="{{confirm_url}}">Confirm</a>`;
+		await m.Newsletter.updateOne({ accountId: user.accountId }, { $set: { confirmation: { subject: "Confirm", previewText: "", markdown } } });
 		await api(user.key, "PATCH", `/newsletters/${user.slug}`, { postalAddress: "2 Main St, Paris" });
 		assert.equal((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).confirmation.markdown, markdown);
+		const kept = (await api(user.key, "GET", `/newsletters/${user.slug}`)).body.confirmation;
+		assert.deepEqual([kept.isCustom, kept.format, kept.content], [true, "markdown", markdown]);
+	});
+
+	test("a newsletter's own last-chance email is the built-in one until it's written, in the editor's HTML or in Markdown, and keeps its button", async () => {
+		const user = await customer("own-last-chance@example.com");
+		const path = `/newsletters/${user.slug}`;
+		const builtIn = (await api(user.key, "GET", path)).body.lastChance;
+		assert.deepEqual([builtIn.isCustom, builtIn.format, builtIn.review], [false, "rich", null]);
+		assert.equal(builtIn.subject, `Do you still want ${user.slug} news?`);
+		assert.ok(builtIn.content.includes('<div data-button=""><a href="{{keep_url}}">Yes, keep sending it</a></div>'));
+
+		const content = '<p>Faz tempo que você não abre.</p><div data-button=""><a href="{{keep_url}}">Sim, quero continuar</a></div>';
+		const saved = await api(user.key, "PATCH", path, { lastChance: { subject: "Ainda quer receber?", format: "rich", content } });
+		assert.deepEqual(saved.body.lastChance, { subject: "Ainda quer receber?", previewText: "", format: "rich", content, isCustom: true, review: null });
+
+		const withoutButton = await api(user.key, "PATCH", path, { lastChance: { format: "rich", content: "<p>Faz tempo.</p>" } });
+		assert.match(assertError(withoutButton, 400, "validation_failed"), /^Last-chance email needs its button: a link to \{\{keep_url\}\}/);
+		assert.equal(assertError(await api(user.key, "PATCH", path, { lastChance: { format: "rich" } }), 400, "validation_failed"), "lastChance.format: send content with it");
+		const inMarkdown = await api(user.key, "PATCH", path, { lastChance: { content: 'Faz tempo.\n\n<a href="{{keep_url}}">Sim</a>' } });
+		assert.deepEqual([inMarkdown.body.lastChance.format, inMarkdown.body.lastChance.isCustom], ["markdown", true], "Markdown without a format");
+
+		const { subject, previewText, format, content: builtInContent } = builtIn;
+		const back = await api(user.key, "PATCH", path, { lastChance: { subject, previewText, format, content: builtInContent } });
+		assert.equal(back.body.lastChance.isCustom, false, "sent back as it was, it's the built-in one again");
+		assert.equal((await m.Newsletter.findOne({ accountId: user.accountId }).lean()).lastChance.subject, "");
+	});
+
+	test("the welcome and confirmation emails take content in the editor's HTML too, and markdown as before", async () => {
+		const user = await customer("email-formats@example.com");
+		const path = `/newsletters/${user.slug}`;
+		const welcome = await api(user.key, "PATCH", path, { requireConfirmation: false, welcome: { enabled: true, subject: "Bem-vindo", markdown: "Obrigado!" } });
+		assert.deepEqual([welcome.body.welcome.format, welcome.body.welcome.content], ["markdown", "Obrigado!"]);
+		const rich = await api(user.key, "PATCH", path, { welcome: { format: "rich", content: "<p>Obrigado, {{first_name|leitor}}!</p>" } });
+		assert.deepEqual([rich.body.welcome.subject, rich.body.welcome.format, rich.body.welcome.content], ["Bem-vindo", "rich", "<p>Obrigado, {{first_name|leitor}}!</p>"]);
+		assertError(await api(user.key, "PATCH", path, { welcome: { format: "rich", content: "<p></p>" } }), 400, "validation_failed");
+
+		const confirmation = '<p>Falta só um clique.</p><div data-button=""><a href="{{confirm_url}}">Confirmar</a></div>';
+		const confirming = await api(user.key, "PATCH", path, {
+			requireConfirmation: true,
+			welcome: { enabled: false },
+			confirmation: { subject: "Confirme sua inscrição", format: "rich", content: confirmation },
+		});
+		assert.deepEqual([confirming.body.confirmation.isCustom, confirming.body.confirmation.content], [true, confirmation]);
+		const withoutButton = await api(user.key, "PATCH", path, { confirmation: { content: "<p>Falta só um clique.</p>", format: "rich" } });
+		assert.match(assertError(withoutButton, 400, "validation_failed"), /^Confirmation email needs its button: a link to \{\{confirm_url\}\}/);
+
+		const before = sesEmails.length;
+		assert.equal((await api(user.signupsKey, "POST", "/contacts", { email: "leitor@example.org" })).body.status, "pending");
+		await flushAfter();
+		const sent = sesEmails.slice(before).find(({ to }) => [to].flat().includes("leitor@example.org"));
+		assert.equal(sent.subject, "Confirme sua inscrição");
+		assert.match(sent.html, /<a href="https:\/\/[^"]+\/confirm\?token=[^"]+" style="display:inline-block;[^"]*">Confirmar<\/a>/, "its button carries the reader's own link");
 	});
 
 	test("images upload as base64 or from a link, into the account's folder", async () => {
@@ -601,6 +888,52 @@ describe("newsletters and images", () => {
 		assertError(await api(user.key, "POST", "/images", { base64: Buffer.from("<svg/>").toString("base64") }), 400, "validation_failed");
 		assertError(await api(user.key, "POST", "/images", {}), 400, "validation_failed");
 		assertError(await api(user.key, "POST", "/images", { url: "https://images.example.com/missing.png" }), 400, "validation_failed");
+	});
+
+	test("a YouTube or Vimeo link becomes a video block: its picture with a play button, stored like an upload, linking to the video", async () => {
+		const user = await customer("videos-api@example.com");
+		const picture = new Uint8Array(await sharp({ create: { width: 480, height: 360, channels: 3, background: "#336699" } }).jpeg().toBuffer());
+		mockService("https://www.youtube.com/oembed", (url) =>
+			url.searchParams.get("url") === "https://www.youtube.com/watch?v=abcDEF12345" ? { title: 'Spring "garden" <tour>' } : null
+		);
+		remoteImages.set("https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg", picture);
+
+		const youtube = await withEnv(S3_ENV, () => api(user.key, "POST", "/videos", { url: "https://youtu.be/abcDEF12345?si=shared" }));
+		assert.equal(youtube.status, 201);
+		const { url, title, imageUrl, html } = youtube.body;
+		assert.equal(url, "https://www.youtube.com/watch?v=abcDEF12345");
+		assert.equal(title, 'Spring "garden" <tour>');
+		const object = s3Objects.at(-1);
+		assert.match(object.Key, new RegExp(`^accounts/${user.accountId}/images/video-abcdef12345-[0-9a-f]{16}\\.jpg$`));
+		assert.equal(imageUrl, `https://cdn.example.com/${object.Key}`);
+		assert.deepEqual(
+			await sharp(object.Body).metadata().then(({ format, width, height }) => ({ format, width, height })),
+			{ format: "jpeg", width: 1280, height: 720 },
+			"the largest picture YouTube has, cropped to the video's shape"
+		);
+		assert.equal(
+			html,
+			`<div data-video=""><a href="${url}"><img src="${imageUrl}" alt="Spring &quot;garden&quot; &lt;tour&gt;" width="600" height="338"></a></div>`
+		);
+		assert.equal((await m.Upload.findOne({ accountId: user.accountId, url: imageUrl }).lean()).contentType, "image/jpeg", "in the library, purged with the account");
+
+		mockService("https://vimeo.com/api/oembed.json", (link) => {
+			const video = link.searchParams.get("url");
+			if (video === "https://vimeo.com/76979871") return { title: "Studio visit", thumbnail_url: "https://i.vimeocdn.com/video/452001751-1280x720" };
+			if (video === "https://vimeo.com/76979872") return { title: "Elsewhere", thumbnail_url: "https://images.example.com/vimeo.jpg" };
+			return null;
+		});
+		remoteImages.set("https://i.vimeocdn.com/video/452001751-1280x720", picture);
+		remoteImages.set("https://images.example.com/vimeo.jpg", picture);
+		const vimeo = await api(user.key, "POST", "/videos", { url: "https://vimeo.com/channels/staffpicks/76979871" });
+		assert.equal(vimeo.status, 201);
+		assert.deepEqual([vimeo.body.url, vimeo.body.title], ["https://vimeo.com/76979871", "Studio visit"]);
+
+		const uploads = await m.Upload.countDocuments({ accountId: user.accountId });
+		assert.match(assertError(await api(user.key, "POST", "/videos", { url: "https://example.com/watch?v=abcDEF12345" }), 400, "validation_failed"), /YouTube or Vimeo/);
+		assert.match(assertError(await api(user.key, "POST", "/videos", { url: "https://youtu.be/privateVid1" }), 400, "validation_failed"), /public or unlisted/);
+		assertError(await api(user.key, "POST", "/videos", { url: "https://vimeo.com/76979872" }), 400, "validation_failed");
+		assert.equal(await m.Upload.countDocuments({ accountId: user.accountId }), uploads, "nothing stored for a link that isn't a video");
 	});
 
 	test("with an S3 bucket, new images go there and are served from its CDN; older ones keep their URL", async () => {

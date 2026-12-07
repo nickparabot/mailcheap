@@ -3,10 +3,12 @@ import { after, before, describe, test } from "node:test";
 import { contactFieldValues } from "../lib/contact-fields.js";
 import { toPreviewFrame } from "../lib/email-preview.js";
 import {
+	SAMPLE_READER,
 	fillForReader,
 	fillMergeTags,
 	findBrokenMergeTags,
 	findMergeTags,
+	findTagsWithoutFallback,
 	formatMergeValue,
 	withMergeFallbacks,
 	withoutMergeTags,
@@ -14,7 +16,7 @@ import {
 import { getPresendChecks } from "../lib/presend-checks.js";
 import { renderEmail } from "../lib/render-email.js";
 import { buildRecipientEmail } from "../lib/sending-rules.js";
-import { activate, as, callApi, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
+import { activate, addAuthor, as, callApi, catchRedirect, form, jsonRequest, signIn, startTestApp } from "./helpers/app.mjs";
 import { published } from "./stubs/qstash.mjs";
 import { sent as sesEmails } from "./stubs/ses.mjs";
 
@@ -74,11 +76,74 @@ describe("field merge tags", () => {
 		assert.equal(without.previewText, "No seats, renewing soon");
 		assert.equal(without.html, "<p>Hi there:  plan,  seats, born on a day we don&#39;t know. {{unknown|x}} {{company}}</p>");
 		assert.equal(
-			fillForReader({ subject: "{{plan|x}}" }, { fields: { plan: "Pro\r\nBcc: x@example.com" } }, FIELDS).subject,
-			"Pro Bcc: x@example.com",
+			fillForReader({ subject: "{{plan|x}}" }, { fields: { plan: "Pro\r\nBcc: someone" } }, FIELDS).subject,
+			"Pro Bcc: someone",
 			"a subject stays on one line"
 		);
 		assert.equal(fillMergeTags("<p>{{plan|<i>free</i> &amp; more}}</p>", { contactFields: FIELDS, isHtml: true }), "<p>&lt;i&gt;free&lt;/i&gt; &amp; more</p>");
+	});
+
+	test("a value prints when it's a few plain words: longer text, or text holding a link, gives way to the fallback", () => {
+		const fill = (text, plan, isHtml = false) => fillMergeTags(text, { firstName: plan, values: { plan }, contactFields: FIELDS, isHtml });
+		const plain = ["Pro", "Acme & Sons", "Tel: 01 23 45 67 89", "v2.5", "Ph.D", "J. R. Ewing", "Münchner Kindl", "x".repeat(80)];
+		for (const value of plain) assert.equal(fill("{{plan|free}}", value), value, value);
+		const links = [
+			"https://login.example.net/verify",
+			"see login.example.net today",
+			"WWW.Example.NET",
+			"login。example。net",
+			"login\u200b.example.net",
+			"someone@example.net",
+			"mailto:someone",
+			"203.0.113.7",
+			"https%3A%2F%2Flogin%2Eexample%2Enet",
+			"x".repeat(81),
+		];
+		for (const value of links) {
+			assert.equal(fill("{{plan|free}}", value), "free", value);
+			assert.equal(fill("Hi {{first_name|there}}", value), "Hi there", `a first name: ${value}`);
+			assert.equal(fill('<a href="{{plan|https://example.com}}">Open</a>', value, true), '<a href="https://example.com">Open</a>', value);
+		}
+		assert.equal(fill("{{seats}} {{birthday}}", "Pro"), " ", "numbers and dates print as they're formatted, whatever their length");
+	});
+
+	test("a value never makes a link with what's written around its tag, and one in a written link's path prints", () => {
+		const fields = ["a", "b", "code"].map((key) => ({ key, label: key, type: "text" })).concat({ key: "n", label: "n", type: "number" });
+		const fill = (html, values, isHtml = true) => fillMergeTags(html, { values, contactFields: fields, isHtml });
+		const joined = [
+			['<a href="https://{{a}}.{{b}}/x">Open</a>', '<a href="https://./x">Open</a>'],
+			['<a href="https://{{a}}{{b|}}.com">Open</a>', '<a href="https://.com">Open</a>'],
+			['<a href="https://{{a}}&period;com">Open</a>', '<a href="https://&period;com">Open</a>'],
+			['<a href="https://{{a}}&#46;com">Open</a>', '<a href="https://&#46;com">Open</a>'],
+			['<a href="https://{{a}}&#x2E;com">Open</a>', '<a href="https://&#x2E;com">Open</a>'],
+			['<a href="https://{{a}}&ordm;com">Open</a>', '<a href="https://&ordm;com">Open</a>'],
+			['<a href="https://example.com@{{a}}/x">Open</a>', '<a href="https://example.com@/x">Open</a>'],
+			['<a href="https://example.com.{{a}}.net/x">Open</a>', '<a href="https://example.com..net/x">Open</a>'],
+			['<a href="//{{a}}/x">Open</a>', '<a href="///x">Open</a>'],
+			['<a href="mailto:{{a}}@example.com">Write</a>', '<a href="mailto:@example.com">Write</a>'],
+			["<p>Go to {{a}}.com now</p>", "<p>Go to .com now</p>"],
+			["<p>Go to {{a|example}}.com now</p>", "<p>Go to example.com now</p>"],
+			["<p>(http://{{n}}/)</p>", "<p>(http:///)</p>"],
+		];
+		for (const [html, expected] of joined) assert.equal(fill(html, { a: "evil-bank", b: "com", n: 3232235777 }), expected, html);
+		assert.equal(fill('<a href="https://example.co\n{{a}}/x">Open</a>', { a: "m" }), '<a href="https://example.co\n/x">Open</a>', "an address reads through a line break");
+		assert.equal(fill("Go to {{a}}.com now", { a: "evil-bank" }, false), "Go to .com now", "in a subject or the plain-text copy too");
+
+		const written = [
+			['<a href="https://example.com/r/{{code|none}}?x=1&amp;y={{code}}">Open</a>', '<a href="https://example.com/r/abc 123?x=1&amp;y=abc 123">Open</a>'],
+			["<p>Hi {{a}}.</p>\n<p>Thanks, {{a}}&rsquo;s team. Write to {{a}}@example.com: {{a}}!</p>", "<p>Hi abc 123.</p>\n<p>Thanks, abc 123&rsquo;s team. Write to abc 123@example.com: abc 123!</p>"],
+			["Hi {{a}}.\nThanks", "Hi abc 123.\nThanks"],
+		];
+		for (const [html, expected] of written) assert.equal(fill(html, { a: "abc 123", code: "abc 123" }), expected, html);
+
+		const noSpace = `<p>${"x".repeat(2500)}{{a}}</p>`;
+		assert.equal(fill(noSpace, { a: "Pro" }), `<p>${"x".repeat(2500)}</p>`, "a tag too far inside a run without a space can't be told from an address");
+		const glued = "{{a}}".repeat(150);
+		assert.equal(fill(glued, { a: "Pro" }), "Pro".repeat(100), "tags against one another print up to a hundred values");
+		const many = "{{a}} and ".repeat(40_000);
+		const started = performance.now();
+		assert.equal(fill(many, { a: "Pro" }), `${"Pro and ".repeat(1000)}${" and ".repeat(39_000)}`, "and an issue made of tags prints its first thousand");
+		assert.ok(performance.now() - started < 2000, "so a send isn't slowed down");
 	});
 
 	test("only the account's own fields are tags: a value without its field and anything else stay as written", () => {
@@ -99,6 +164,18 @@ describe("field merge tags", () => {
 		assert.deepEqual(findBrokenMergeTags(["{{plan}}"]), ["{{plan}}"], "another account's field is no tag here");
 	});
 
+	test("{{email}} prints each reader's own address as it is, escaped in HTML, and never anyone's in public", () => {
+		const email = { subject: "For {{email}}", html: '<p>Sent to {{email|you}}</p><a href="mailto:{{email}}">Write</a>', text: "Sent to {{ Email }}" };
+		const filled = fillForReader(email, { firstName: "Jo", email: "jo.o'neil+news@example.com", fields: {} }, FIELDS);
+		assert.equal(filled.subject, "For jo.o'neil+news@example.com");
+		assert.equal(filled.html, '<p>Sent to jo.o&#39;neil+news@example.com</p><a href="mailto:jo.o&#39;neil+news@example.com">Write</a>', "an address, its own reader's");
+		assert.equal(filled.text, "Sent to jo.o'neil+news@example.com");
+		assert.equal(fillForReader({ text: "{{email}}" }, SAMPLE_READER).text, "jane@example.com", "the previews' sample reader");
+		assert.equal(withMergeFallbacks("<p>Sent to {{email|you}}</p>", { isHtml: true }), "<p>Sent to you</p>");
+		assert.deepEqual(findBrokenMergeTags(["{{email}} {{ EMAIL|x }}"]), []);
+		assert.deepEqual(findTagsWithoutFallback(["{{email}}"]), [], "every reader has one");
+	});
+
 	test("public pages print each tag's fallback, and a page's address drops every tag", () => {
 		assert.equal(withMergeFallbacks("Your {{plan|free}} plan, {{seats}} seats", { contactFields: FIELDS }), "Your free plan,  seats");
 		assert.equal(withMergeFallbacks("<p>{{plan|<i>free</i>}}</p>", { isHtml: true, contactFields: FIELDS }), "<p>&lt;i&gt;free&lt;/i&gt;</p>");
@@ -106,32 +183,68 @@ describe("field merge tags", () => {
 		assert.equal(withoutMergeTags("{{first_name|Friend}}, your {{plan|free}} plan {{other}}"), "Friend, your free plan ");
 	});
 
-	test("the editor draws the account's tags only", () => {
-		const text = "Hi {{first_name|there}}, {{Plan}} {{nope}} {{seats|0}}";
+	test("the editor draws the account's tags only, each with its fallback", () => {
+		const text = "Hi {{first_name|there}}, {{Plan}} {{nope}} {{seats|0}} {{ birthday | soon }}";
 		assert.deepEqual(
-			findMergeTags(text, FIELDS).map(({ index, length, key }) => [text.slice(index, index + length), key]),
+			findMergeTags(text, FIELDS).map(({ index, length, key, fallback }) => [text.slice(index, index + length), key, fallback]),
 			[
-				["{{first_name|there}}", "first_name"],
-				["{{Plan}}", "plan"],
-				["{{seats|0}}", "seats"],
+				["{{first_name|there}}", "first_name", "there"],
+				["{{Plan}}", "plan", ""],
+				["{{seats|0}}", "seats", "0"],
+				["{{ birthday | soon }}", "birthday", "soon"],
 			]
 		);
 	});
 
 	test("the review step takes the account's tags, still points out any other, and counts the subject with fallbacks", () => {
 		const rendered = { html: "<p>{{unsubscribe_url}}</p>", bytes: 100 };
-		const base = { previewText: "Hi {{seats|no}}", testSentAt: new Date(), body: "<p>{{birthday}} {{PLAN|free}}</p>" };
+		const base = { previewText: "Hi {{seats|no}}", testSentAt: new Date(), body: "<p>{{birthday|soon}} {{PLAN|free}}</p>" };
 		const checks = (campaign, contactFields) =>
 			getPresendChecks({ campaign: { ...base, ...campaign }, newsletter: { postalAddress: "1 Main St" }, rendered, contactFields, isSendingEnabled: true })
 				.checks;
 		assert.equal(checks({ subject: "Your {{plan|free}} plan" }, FIELDS).some(({ id }) => id === "merge-tags"), false);
 		const broken = checks({ subject: "Your {{plan|free}} plan, {{FNAME}}" }, FIELDS).find(({ id }) => id === "merge-tags");
 		assert.equal(broken.isWarning, true);
-		assert.equal(broken.message, "{{FNAME}} goes out as written: only {{first_name}} and your contact fields are filled in");
+		assert.equal(broken.message, "{{FNAME}} goes out as written: only {{first_name}}, {{email}} and your contact fields are filled in");
 		const withoutFields = checks({ subject: "Your {{plan|free}} plan" }, []).find(({ id }) => id === "merge-tags");
 		assert.match(withoutFields.message, /^\{\{plan\|free\}\} goes out as written/);
 		const subject = `${"x".repeat(60)} {{plan|free}}`;
 		assert.equal(checks({ subject }, FIELDS).find(({ id }) => id === "subject-length").detail, "65", "the fallback's length, not the tag's");
+	});
+
+	test("a name or field without a fallback leaves a gap, which the review step points out after tags that go out as written", () => {
+		const fields = [...FIELDS, { key: "tier", label: "VIP tier", type: "text" }];
+		assert.deepEqual(findTagsWithoutFallback(["Hi {{first_name}}, {{ Plan }} {{plan|}} {{seats|0}} {{nope}}", "<p>{{first_name}} {{tier}}</p>"], fields), [
+			{ tag: "{{first_name}}", name: "first name" },
+			{ tag: "{{ Plan }}", name: "plan" },
+			{ tag: "{{tier}}", name: "VIP tier" },
+		]);
+		assert.deepEqual(findTagsWithoutFallback(["{{plan}}"]), [], "another account's field goes out as written instead");
+
+		const rendered = { html: "<p>{{unsubscribe_url}}</p>", bytes: 100 };
+		const checks = (campaign) =>
+			getPresendChecks({
+				campaign: { subject: "Your plan", previewText: "Hi", testSentAt: new Date(), body: "<p>Hi</p>", ...campaign },
+				newsletter: { postalAddress: "1 Main St" },
+				rendered,
+				contactFields: FIELDS,
+				isSendingEnabled: true,
+			}).checks.find(({ id }) => id === "merge-tags");
+		const gap = checks({ subject: "Your {{plan}} plan" });
+		assert.deepEqual([gap.isWarning, gap.message, gap.words, gap.field, gap.detail], [
+			true,
+			"{{plan}} leaves a gap for readers with no plan: add | and a word inside the braces",
+			"{{plan}}",
+			"subject",
+			null,
+		]);
+		const both = checks({ body: "<p>Hi {{first_name}}, {{FNAME}}</p>" });
+		assert.deepEqual([both.message, both.field, both.detail], [
+			"{{FNAME}} goes out as written: only {{first_name}}, {{email}} and your contact fields are filled in",
+			"content",
+			"2",
+		]);
+		assert.equal(checks({ body: "<p>Hi {{first_name|}}</p>" }), undefined, "a | alone leaves the gap on purpose");
 	});
 
 	test("a recipient's email and the dashboard's preview fill the same values the same way", () => {
@@ -184,6 +297,7 @@ describe("field tags in sends, tests and previews", () => {
 			)
 		);
 		user.newsletterId = url.split("/").at(-1);
+		await addAuthor(user);
 		for (const field of fields) assert.ok((await as(user, () => m.contacts.createContactField(field))).field, field.label);
 		user.key = (await as(user, () => m.apiKeys.createApiKey(null, form({ name: "Agent", level: "full" })))).key;
 		return user;

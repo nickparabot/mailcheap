@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { getLimiter, isLimitedInMemory, isRateLimited } from "../lib/rate-limit.js";
+import { consumeInMemory, consumeRateLimit, countLeft, getLimiter, isLimitedInMemory, isRateLimited } from "../lib/rate-limit.js";
 
 delete process.env.UPSTASH_REDIS_REST_URL;
 delete process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -33,10 +33,21 @@ test("a Redis error or timeout falls back to memory instead of letting everythin
 });
 
 test("Redis answers decide while it's up", async () => {
-	const allowing = { limit: async () => ({ success: true }) };
-	const refusing = { limit: async () => ({ success: false }) };
+	const allowing = { limit: async () => ({ success: true, limit: 3, remaining: 2, reset: Date.now() + 60_000 }) };
+	const refusing = { limit: async () => ({ success: false, limit: 3, remaining: 0, reset: Date.now() + 60_000 }) };
 	assert.equal(await countAllowed({ ...LOGIN, key: "198.51.100.5" }, 5, allowing), 5);
 	assert.equal(await countAllowed({ ...LOGIN, key: "198.51.100.5" }, 2, refusing), 0);
+	const refused = await consumeRateLimit({ ...LOGIN, key: "198.51.100.6" }, refusing);
+	assert.equal(refused.limited, true);
+	assert.deepEqual([refused.limit, refused.remaining], [3, 0]);
+});
+
+test("consumeRateLimit reports what's left and when the window opens again", () => {
+	const limits = { name: "test-consume", limit: 2, window: "10 s" };
+	const start = Date.parse("2026-12-05T12:00:00Z");
+	assert.deepEqual(consumeInMemory({ ...limits, key: "a" }, start), { limited: false, limit: 2, remaining: 1, reset: start + 10_000 });
+	assert.deepEqual(consumeInMemory({ ...limits, key: "a" }, start + 100), { limited: false, limit: 2, remaining: 0, reset: start + 10_000 });
+	assert.deepEqual(consumeInMemory({ ...limits, key: "a" }, start + 200), { limited: true, limit: 2, remaining: 0, reset: start + 10_000 });
 });
 
 test("a name can take several limits, as a plan's signup limits do: one count, which each compares with its own", async () => {
@@ -61,6 +72,19 @@ test("with Redis, each limit has its own limiter, all keeping their name's count
 		delete process.env.UPSTASH_REDIS_REST_URL;
 		delete process.env.UPSTASH_REDIS_REST_TOKEN;
 	}
+});
+
+test("what's left of a limit is read without counting a request, from Redis or memory", async (t) => {
+	const limits = { name: "test-left", limit: 3, window: "1 d", key: "newsletter-a" };
+	assert.equal(await countLeft(limits), 3);
+	await isRateLimited(limits);
+	assert.deepEqual([await countLeft(limits), await countLeft(limits)], [2, 2], "reading it twice takes nothing");
+	assert.equal(await countLeft({ ...limits, limit: 6 }), 5, "a bigger plan's limit on the same count");
+
+	t.mock.method(console, "error", () => {});
+	assert.equal(await countLeft(limits, { getRemaining: async () => ({ remaining: 1 }) }), 1);
+	assert.equal(await countLeft(limits, { getRemaining: async () => ({ remaining: -2 }) }), 0);
+	assert.equal(await countLeft(limits, { getRemaining: async () => Promise.reject(new Error("fetch failed")) }), 2, "memory's count while Redis is down");
 });
 
 test("memory limits open again once the window has passed", () => {

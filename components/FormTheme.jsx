@@ -1,26 +1,28 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState, useTransition } from "react";
-import { Check, ChevronLeft, Loader2, Mail, Monitor, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { Check, ChevronLeft, Loader2, Mail, Monitor, Moon, RotateCcw, SlidersHorizontal, Sun } from "lucide-react";
 import { saveTheme } from "@/app/(app)/newsletters/actions";
 import BarSave from "@/components/BarSave";
 import FieldsTheme from "@/components/FieldsTheme";
 import PreviewEmail from "@/components/PreviewEmail";
 import { PreviewThemeCard, PreviewThemeSite } from "@/components/PreviewTheme";
 import { Button } from "@/components/ui/button";
-import { UNSUBSCRIBE_PLACEHOLDER, renderEmail } from "@/lib/render-email";
+import { UNSUBSCRIBE_PLACEHOLDER, renderEmail, withEmailMode } from "@/lib/render-email";
 import { THEME_PRESETS, getThemeOutput, normalizeTheme, resolveTheme } from "@/lib/themes";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
-// Design: the presets as cards, each showing the newsletter's website and an email in it. A click applies one at once,
-// with an undo; Customize changes its colors, fonts and shapes with both previews live, saved with the bar like the
-// other settings. The draft holds a theme's full values: saving sends them all, so nothing left from before survives.
-export default function FormTheme({ newsletter, postalAddress }) {
+// Design: the presets as cards, each showing the newsletter's website and an email in it, in the mode readers get
+// where they can't pick theirs: the appearance's, else the one the preset is made for. A click applies one at once, with
+// an undo, and keeps the appearance; Customize changes it, the colors, fonts and shapes with both previews live, saved
+// with the bar like the other settings. The draft holds a theme's full values: saving sends them all, so nothing left
+// from before survives.
+export default function FormTheme({ newsletter, postalAddress, isCustomizingAtStart = false }) {
 	const [saved, setSaved] = useState(() => toValues(newsletter.theme));
 	const [draft, setDraft] = useState(saved);
 	const [savedAt, setSavedAt] = useState(null);
-	const [isCustomizing, setIsCustomizing] = useState(false);
+	const [isCustomizing, setIsCustomizing] = useState(isCustomizingAtStart);
 	const [applyingId, setApplyingId] = useState(null);
 	const [isSaving, startSaving] = useTransition();
 	const isDirty = toKey(draft) !== toKey(saved);
@@ -28,7 +30,7 @@ export default function FormTheme({ newsletter, postalAddress }) {
 	function apply(presetId) {
 		if (presetId === saved.preset) return setIsCustomizing(true);
 		const previous = saved;
-		const next = toValues({ preset: presetId });
+		const next = toValues({ preset: presetId, appearance: saved.appearance });
 		setSaved(next);
 		setDraft(next);
 		setApplyingId(presetId);
@@ -85,7 +87,7 @@ export default function FormTheme({ newsletter, postalAddress }) {
 						<CardTheme
 							key={preset.id}
 							preset={preset}
-							values={preset.id === saved.preset ? draft : toValues({ preset: preset.id })}
+							values={preset.id === saved.preset ? draft : toValues({ preset: preset.id, appearance: draft.appearance })}
 							newsletter={newsletter}
 							isApplied={preset.id === saved.preset}
 							isApplying={applyingId === preset.id}
@@ -117,7 +119,7 @@ function CardTheme({ preset, values, newsletter, isApplied, isApplying, stagger,
 				aria-label={isApplied ? `Customize ${preset.name}` : `Use ${preset.name}`}
 				className="block w-full text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset"
 			>
-				<PreviewThemeCard theme={resolved} newsletter={newsletter} />
+				<PreviewThemeCard theme={resolved} newsletter={newsletter} mode={resolved.mode} />
 			</button>
 			<div className={cn("flex h-12 items-center justify-between gap-3 border-t border-border/60 pl-4", isApplied ? "pr-2" : "pr-4")}>
 				<span className="flex min-w-0 items-center gap-2 text-sm font-medium">
@@ -134,7 +136,7 @@ function CardTheme({ preset, values, newsletter, isApplied, isApplying, stagger,
 					{isApplied && resolved.isCustomized && <span className="truncate text-xs font-normal text-muted-foreground">Customized</span>}
 				</span>
 				<span className="flex shrink-0 items-center gap-3">
-					<ListPalette colors={resolved.isAdaptive ? ADAPTIVE_COLORS : resolved.colors} />
+					<ListPalette colors={resolved.colors} />
 					{isApplied && (
 						<Button type="button" size="sm" onClick={onCustomize}>
 							<SlidersHorizontal />
@@ -147,16 +149,17 @@ function CardTheme({ preset, values, newsletter, isApplied, isApplying, stagger,
 	);
 }
 
-// The theme's page, text and accent, at a glance. Hovering the card spreads them apart a little.
+// The theme's page, text and accent, at a glance, in the mode its card shows. Hovering the card spreads them apart a
+// little.
 function ListPalette({ colors }) {
 	return (
 		<span aria-hidden="true" className="flex items-center px-1">
 			{PALETTE.map(({ key, spread }) => (
 				<span
 					key={key}
-					style={{ backgroundColor: colors[key] }}
+					style={{ "--dot": colors[key] }}
 					className={cn(
-						"size-3.5 rounded-full shadow-[0_0_0_2px_var(--card),inset_0_0_0_1px_rgb(0_0_0/0.12)] transition-[translate] duration-200 ease-out not-first:-ml-1 dark:shadow-[0_0_0_2px_var(--card),inset_0_0_0_1px_rgb(255_255_255/0.16)]",
+						"size-3.5 rounded-full bg-(--dot) shadow-[0_0_0_2px_var(--card),inset_0_0_0_1px_rgb(0_0_0/0.12)] transition-[translate] duration-200 ease-out not-first:-ml-1 dark:shadow-[0_0_0_2px_var(--card),inset_0_0_0_1px_rgb(255_255_255/0.16)]",
 						spread
 					)}
 				/>
@@ -165,19 +168,34 @@ function ListPalette({ colors }) {
 	);
 }
 
+// The website and the email show the theme's mode, the one its card shows. On auto, the sun and the moon above them
+// show the other, and so does editing its colors: they change nothing on the theme. Where emails sit only shows on a
+// computer's wider screen: picking it brings up the email there.
 function PanelCustomize({ newsletter, postalAddress, draft, onChange, onBack }) {
 	const [view, setView] = useState("website");
+	const [device, setDevice] = useState("desktop");
+	const [pickedMode, setPickedMode] = useState(null);
 	const resolved = useMemo(() => resolveTheme(draft), [draft]);
+	const isAuto = resolved.appearance === "auto";
+	const mode = isAuto ? (pickedMode ?? resolved.mode) : resolved.appearance;
 	const deferredDraft = useDeferredValue(draft);
 	const emailHtml = useMemo(
 		() =>
-			renderEmail({
-				markdown: SAMPLE_EMAIL,
-				subject: "This week",
-				newsletter: { name: newsletter.name, postalAddress, theme: deferredDraft },
-			}).html.replaceAll(UNSUBSCRIBE_PLACEHOLDER, "#"),
-		[deferredDraft, newsletter.name, postalAddress]
+			withEmailMode(
+				renderEmail({
+					markdown: SAMPLE_EMAIL,
+					subject: "This week",
+					newsletter: { name: newsletter.name, postalAddress, theme: deferredDraft },
+				}).html.replaceAll(UNSUBSCRIBE_PLACEHOLDER, "#"),
+				mode
+			),
+		[deferredDraft, newsletter.name, postalAddress, mode]
 	);
+
+	function showEmail() {
+		setView("email");
+		setDevice("desktop");
+	}
 
 	// From lg, both panels take the screen's height below the page's title, the controls scrolling in theirs.
 	return (
@@ -193,44 +211,55 @@ function PanelCustomize({ newsletter, postalAddress, draft, onChange, onBack }) 
 						{resolved.name}
 					</button>
 					{resolved.isCustomized && (
-						<Button type="button" variant="ghost" size="sm" onClick={() => onChange(toValues({ preset: draft.preset }))}>
+						<Button
+							type="button"
+							variant="ghost"
+							size="sm"
+							onClick={() => onChange(toValues({ preset: draft.preset, appearance: draft.appearance }))}
+						>
 							<RotateCcw />
 							Reset
 						</Button>
 					)}
 				</div>
 				<div className="p-4 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:overscroll-contain lg:[scrollbar-width:thin]">
-					<FieldsTheme values={draft} onChange={onChange} />
+					<FieldsTheme values={draft} onChange={onChange} shownMode={mode} onModeEdit={setPickedMode} onEmailChange={showEmail} />
 				</div>
 			</div>
 			<div className="order-first flex flex-col gap-3 lg:order-none lg:min-h-0">
-				<div role="tablist" aria-label="Preview" className="flex w-fit shrink-0 gap-1 rounded-xl bg-muted p-1">
-					{VIEWS.map(({ id, label, icon: Icon }) => (
-						<button
-							key={id}
-							type="button"
-							role="tab"
-							aria-selected={view === id}
-							onClick={() => setView(id)}
-							className={cn(
-								"flex h-8 items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-muted-foreground transition-[color,background-color,box-shadow,scale] duration-150 ease-out hover:text-foreground active:scale-[0.96]",
-								view === id && "bg-background text-foreground shadow-border"
-							)}
-						>
-							<Icon className="size-4" aria-hidden="true" />
-							{label}
-						</button>
-					))}
+				<div className="flex shrink-0 items-center justify-between gap-3">
+					<div role="tablist" aria-label="Preview" className="flex w-fit gap-1 rounded-xl bg-muted p-1">
+						{VIEWS.map(({ id, label, icon: Icon }) => (
+							<button
+								key={id}
+								type="button"
+								role="tab"
+								aria-selected={view === id}
+								onClick={() => setView(id)}
+								className={cn(
+									"flex h-8 items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-muted-foreground transition-[color,background-color,box-shadow,scale] duration-150 ease-out hover:text-foreground active:scale-[0.96]",
+									view === id && "bg-background text-foreground shadow-border"
+								)}
+							>
+								<Icon className="size-4" aria-hidden="true" />
+								{label}
+							</button>
+						))}
+					</div>
+					{isAuto && <PickerPreviewMode value={mode} onChange={setPickedMode} />}
 				</div>
 				{view === "website" ? (
 					<div className="h-[min(62svh,40rem)] overflow-y-auto overscroll-contain rounded-xl shadow-border lg:h-auto lg:min-h-0 lg:flex-1">
-						<PreviewThemeSite theme={resolved} newsletter={newsletter} />
+						<PreviewThemeSite theme={resolved} newsletter={newsletter} mode={mode} />
 					</div>
 				) : (
 					<PreviewEmail
 						html={emailHtml}
 						sender={{ name: newsletter.name, fromName: newsletter.fromName, fromEmail: newsletter.fromEmail, imageUrl: newsletter.imageUrl }}
 						subject="This week"
+						desktopWidth={1024}
+						device={device}
+						onDeviceChange={setDevice}
 						className="lg:min-h-0 lg:flex-1"
 					/>
 				)}
@@ -239,9 +268,34 @@ function PanelCustomize({ newsletter, postalAddress, draft, onChange, onBack }) 
 	);
 }
 
-// The values the customizer edits and saving sends, from a stored theme.
+// Which colors the preview shows, light or dark, as readers on auto get one or the other.
+function PickerPreviewMode({ value, onChange }) {
+	return (
+		<div role="group" aria-label="Preview in" className="flex shrink-0 gap-1 rounded-xl bg-muted p-1">
+			{PREVIEW_MODES.map(({ id, label, icon: Icon }) => (
+				<button
+					key={id}
+					type="button"
+					aria-label={label}
+					aria-pressed={value === id}
+					title={`Preview in ${label.toLowerCase()}`}
+					onClick={() => onChange(id)}
+					className={cn(
+						"grid h-8 w-9 place-items-center rounded-lg text-muted-foreground transition-[color,background-color,box-shadow,scale] duration-150 ease-out hover:text-foreground active:scale-[0.96]",
+						value === id && "bg-background text-foreground shadow-border"
+					)}
+				>
+					<Icon className="size-4" aria-hidden="true" />
+				</button>
+			))}
+		</div>
+	);
+}
+
+// The values the customizer edits and saving sends, from a stored theme: its appearance and each mode's colors,
+// without colors, which repeats one of them.
 function toValues(theme) {
-	const { name, customized, ...values } = getThemeOutput(theme);
+	const { name, customized, colors, ...values } = getThemeOutput(theme);
 	return values;
 }
 
@@ -257,8 +311,10 @@ const VIEWS = [
 	{ id: "website", label: "Website", icon: Monitor },
 	{ id: "email", label: "Email", icon: Mail },
 ];
-// MailCheap's own colors follow the dashboard's light or dark mode, like its preview.
-const ADAPTIVE_COLORS = { background: "var(--background)", text: "var(--foreground)", accent: "var(--primary)" };
+const PREVIEW_MODES = [
+	{ id: "light", label: "Light", icon: Sun },
+	{ id: "dark", label: "Dark", icon: Moon },
+];
 // Without reduced motion, the outer dots move out past their overlap.
 const PALETTE = [
 	{ key: "background", spread: "motion-safe:group-hover/card:-translate-x-1.5" },
@@ -280,5 +336,5 @@ An [essay on doing fewer things](https://example.com) that I keep coming back to
 Reply to this email: I read every answer.
 :::
 
-<a href="#" style="display:inline-block;background:#18181b;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 22px;border-radius:8px;">Read the full issue</a>
+<div data-button=""><a href="https://example.com">Read the full issue</a></div>
 `;

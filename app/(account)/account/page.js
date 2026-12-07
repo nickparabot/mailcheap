@@ -1,33 +1,36 @@
 import Link from "next/link";
-import { ArrowUpRight, CreditCard, Lock, Send } from "lucide-react";
-import { openBillingPortal } from "@/app/(account)/billing/actions";
+import { CreditCard, ExternalLink, Lock, Send } from "lucide-react";
 import AvatarUser from "@/components/AvatarUser";
 import BadgeStatus from "@/components/BadgeStatus";
 import CardSettings, { RowSettings } from "@/components/CardSettings";
-import { getPlanDetails } from "@/components/CardSubscription";
-import CardSummaryEmail from "@/components/CardSummaryEmail";
+import { BadgePlan, getPlanDetails } from "@/components/CardSubscription";
 import DialogDeleteAccount from "@/components/DialogDeleteAccount";
 import FormProfile from "@/components/FormProfile";
 import HeaderPage from "@/components/HeaderPage";
 import LayoutNarrow from "@/components/LayoutNarrow";
+import NoticePlanFit from "@/components/NoticePlanFit";
 import { Button } from "@/components/ui/button";
 import { DELETION_GRACE_DAYS, getDeletionBlockers } from "@/lib/account-deletion";
-import { getAccountStatus, hasActiveSubscription } from "@/lib/account-state";
-import { hasGoogleSignIn } from "@/lib/accounts";
+import { hasActiveSubscription } from "@/lib/account-state";
+import { MAX_NAME_LENGTH, hasGoogleSignIn } from "@/lib/accounts";
 import { requireAccount } from "@/lib/auth";
-import { APP_NAME, getEmailFrom, isCloud } from "@/lib/config";
+import { isCloud } from "@/lib/config";
 import { formatDate } from "@/lib/format";
 import { gravatarHash } from "@/lib/gravatar";
-import { getAccountPlan } from "@/lib/plans";
-import { MAX_NAME_LENGTH } from "@/lib/profile";
-import { SUMMARY_HOUR, getSummaryFrequency, isSummaryEligible } from "@/lib/summary";
+import { CHANGE_PLAN_PATH, getAccountLimits, getAccountPlan, getPlanFitNote } from "@/lib/plans";
+import { siteExtensions } from "@/lib/site-extensions";
+import { countActiveContacts } from "@/lib/usage";
 
 export const metadata = { title: "Account" };
 
 // The whole account, apart from any newsletter: who signs in, billing, and deleting it.
 export default async function AccountPage() {
 	const { user, account } = await requireAccount();
-	const [blockers, hasGoogle] = await Promise.all([getDeletionBlockers(account), hasGoogleSignIn(user.id)]);
+	const [blockers, hasGoogle, subscribers] = await Promise.all([
+		getDeletionBlockers(account),
+		hasGoogleSignIn(user.id),
+		isCloud() ? countActiveContacts(account._id) : 0,
+	]);
 
 	return (
 		<LayoutNarrow>
@@ -45,31 +48,22 @@ export default async function AccountPage() {
 						</span>
 					</RowSettings>
 				</CardSettings>
-				{isCloud() && <CardBilling account={account} />}
-				{isCloud() && (
-					<CardSummaryEmail
-						frequency={getSummaryFrequency(account)}
-						isEligible={isSummaryEligible(account)}
-						hour={SUMMARY_HOUR}
-						sender={getSummarySender()}
-						stagger={3}
-					/>
-				)}
+				{isCloud() && <CardBilling account={account} subscribers={subscribers} />}
+				{isCloud() && <CardLegal />}
 				<CardDelete email={user.email} blockers={blockers} cancelAt={account.cancelAt} />
 			</div>
 		</LayoutNarrow>
 	);
 }
 
-// MailCheap as the preview shows the sender, the way the inbox will.
-function getSummarySender() {
-	const from = getEmailFrom() ?? "";
-	return { name: APP_NAME, fromName: APP_NAME, fromEmail: /<([^>]+)>/.exec(from)?.[1] ?? from, imageUrl: "/icon-192.png" };
-}
-
-function CardBilling({ account }) {
+function CardBilling({ account, subscribers }) {
 	const isActive = hasActiveSubscription(account);
 	const details = isActive ? getPlanDetails(account) : [];
+	const plan = getAccountPlan(account);
+	const limits = getAccountLimits(account);
+	const overLimit = isActive && limits && subscribers > limits.subscribers;
+	// Compare against the effective cap (limitOverrides), not only the plan's catalog number.
+	const note = overLimit && plan ? getPlanFitNote(subscribers, { ...plan, subscribers: limits.subscribers }) : null;
 
 	return (
 		<CardSettings
@@ -77,16 +71,36 @@ function CardBilling({ account }) {
 			stagger={2}
 			action={
 				<Button asChild variant="outline" size="sm">
-					<Link href="/billing">{isActive ? "Manage billing" : "Pick a plan"}</Link>
+					<Link href={overLimit ? CHANGE_PLAN_PATH : "/billing"}>{isActive ? "Manage billing" : "Pick a plan"}</Link>
 				</Button>
 			}
 		>
 			<RowSettings label="Plan">
 				<span className="flex min-h-9 flex-wrap items-center gap-x-2.5 gap-y-1">
-					<span className="text-sm font-medium">{isActive ? (getAccountPlan(account)?.name ?? "Your plan") : "No plan"}</span>
-					{(isActive || account.subscriptionStatus) && <BadgeStatus status={getAccountStatus(account)} />}
+					<span className="text-sm font-medium">{isActive ? (plan?.name ?? "Your plan") : "No plan"}</span>
+					{(isActive || account.subscriptionStatus) && <BadgePlan account={account} />}
 					{details.length > 0 && <span className="text-sm text-muted-foreground tabular-nums">{details.join(" · ")}</span>}
 				</span>
+			</RowSettings>
+			{note && (
+				<div className="px-4 pb-4">
+					<NoticePlanFit note={note} supportChatPath={siteExtensions.supportChatPath} />
+				</div>
+			)}
+		</CardSettings>
+	);
+}
+
+function CardLegal() {
+	return (
+		<CardSettings title="Legal" stagger={3}>
+			<RowSettings label="Data processing" hint="GDPR Article 28 agreement for your subscribers, with EU standard contractual clauses.">
+				<Button asChild variant="outline" size="sm">
+					<a href="/dpa" target="_blank" rel="noopener noreferrer">
+						Data processing agreement
+						<ExternalLink className="size-3.5 opacity-60" />
+					</a>
+				</Button>
 			</RowSettings>
 		</CardSettings>
 	);
@@ -103,18 +117,15 @@ function CardDelete({ email, blockers, cancelAt }) {
 				<RowBlocker
 					icon={CreditCard}
 					title={cancelAt ? `Your plan ends on ${formatDate(cancelAt)}` : "Cancel your plan first"}
-					text={
-						cancelAt
-							? "You can delete your account once it has ended."
-							: "Deleting your account doesn't stop Stripe from billing it. Cancel it in the billing portal."
-					}
+					text={cancelAt ? "You can delete your account once it has ended." : "Deleting your account doesn't stop your plan's billing: cancel it first."}
 				>
-					<form action={openBillingPortal}>
-						<Button type="submit" variant="outline" size="sm">
-							Billing portal
-							<ArrowUpRight data-icon="inline-end" className="opacity-60" />
-						</Button>
-					</form>
+					{!cancelAt && (
+						<span className="flex">
+							<Button asChild variant="outline" size="sm">
+								<Link href="/billing/cancel">Cancel plan</Link>
+							</Button>
+						</span>
+					)}
 				</RowBlocker>
 			)}
 			{blockers?.campaigns.length > 0 && (

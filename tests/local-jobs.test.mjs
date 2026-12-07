@@ -250,3 +250,35 @@ test("/api/jobs/run only answers the server's own ticker, and only with the loca
 	assert.deepEqual(Object.keys(await response.json()).toSorted(), ["done", "failed", "retried"]);
 	await withEnv({ JOB_QUEUE: "" }, async () => assert.equal((await call(`Bearer ${token}`)).status, 404));
 });
+
+test("upstream's newer job kinds run on the local queue, and a summary is queued for its newsletter", async () => {
+	const accountId = objectId();
+	const newsletterId = objectId();
+	const automationId = objectId();
+	// The bodies are the ones the publishers post (lib/sending.js, lib/signup-holds.js, lib/automations.js,
+	// lib/summary-send.js): a kind missing from the queue would throw here, and one missing a handler would fail its job.
+	await m.sending.publishJob({ url: `${APP}/api/jobs/check-send`, body: { accountId, campaignId: objectId() } });
+	await m.sending.publishJob({ url: `${APP}/api/jobs/recheck-hold`, body: { accountId, campaignId: objectId() } });
+	await m.sending.publishJob({ url: `${APP}/api/jobs/release-signups`, body: { accountId, newsletterId } });
+	await m.sending.publishJob({ url: `${APP}/api/jobs/run-automation`, body: { accountId, automationId } });
+	await m.sending.publishJob({ url: `${APP}/api/jobs/send-summary`, body: { newsletterId, key: "weekly:2026-10-26" } });
+
+	const lines = [];
+	const original = console.info;
+	console.info = (...args) => lines.push(args.join(" "));
+	try {
+		await runNow();
+	} finally {
+		console.info = original;
+	}
+
+	const jobs = await m.Job.find({ recurring: { $ne: true } }).lean();
+	assert.deepEqual(jobs.map(({ status }) => status).toSorted(), ["done", "done", "done", "done", "done"]);
+	assert.match(lines.find((line) => line.startsWith("[send-check] ")), new RegExp(accountId));
+	assert.match(lines.find((line) => line.startsWith("[hold-recheck] ")), new RegExp(accountId));
+	assert.match(lines.find((line) => line.startsWith("[signup-holds] ")), new RegExp(newsletterId));
+	assert.match(lines.find((line) => line.startsWith("[automations] ")), new RegExp(automationId));
+	const summary = lines.find((line) => line.startsWith("[summary] "));
+	assert.match(summary, new RegExp(newsletterId), "the summary reads its newsletter, not an account");
+	assert.doesNotMatch(summary, /"skipped":"invalid"/);
+});

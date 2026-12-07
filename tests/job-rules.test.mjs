@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
 import { test } from "node:test";
 import {
 	JOB_KINDS,
@@ -45,15 +46,11 @@ test("a JOB_QUEUE typo, the local queue on Vercel and a bad JOB_CONCURRENCY keep
 });
 
 test("every job route QStash is sent to has a local kind, and the crons and the bounce mailbox recur", () => {
-	assert.deepEqual(ROUTE_JOB_KINDS.toSorted(), [
-		"check-first-send",
-		"import-contacts",
-		"purge-account",
-		"resume-send",
-		"send-batch",
-		"send-scheduled",
-		"send-summary",
-	]);
+	// The routes are the source of truth: a new app/api/jobs/<kind> without its local kind would be dropped by the queue.
+	const routeKinds = readdirSync(new URL("../app/api/jobs", import.meta.url), { withFileTypes: true })
+		.filter((entry) => entry.isDirectory() && entry.name !== "run")
+		.map((entry) => entry.name);
+	assert.deepEqual(ROUTE_JOB_KINDS.toSorted(), routeKinds.toSorted());
 	assert.deepEqual(RECURRING_JOB_KINDS, ["fetch-bounces", "cron-hourly", "cron-list-hygiene", "cron-postmaster"]);
 	assert.equal(new Set(JOB_KINDS).size, JOB_KINDS.length);
 });
